@@ -27,6 +27,7 @@ from parser.flex_fetch import (FLEX_BUDGET_SEC, FLEX_CONFIG_NOTES,
                                parse_accounts_env, poll_statement)
 from parser.dataroma import fetch_all as fetch_all_13f
 from parser.quotes import needed_closes, refresh_after, resolve_closes
+from parser.risk_alerts import evaluate as evaluate_risk_alerts
 from parser.ibkr_flex_csv import describe_sections
 from parser.snapshots import MAX_KEEP, load_snapshots, record_snapshot
 from parser.targets import evaluate_targets
@@ -623,6 +624,35 @@ def _read_risk_settings() -> dict:
         app.logger.warning("risk settings file is invalid; ignoring it")
         return _blank_risk_settings()
     return {"version": 1, **norm, "updated_at": stored.get("updated_at") or ""}
+
+
+# --- The verdict, for something that is not the page -----------------------
+#
+# The risk panel judges every line in the browser, so its answer exists only
+# while the page is open. This endpoint computes the same verdict on the
+# server (parser/risk_alerts.py, a port of static/js/risk.js held to it by a
+# parity test) for a consumer that wants to notify: it diffs the item keys
+# between two statements to tell a new alarm from a standing one.
+#
+# Read-only and stateless: nothing is stored, nothing is fetched (prices come
+# from the statements and the quotes cache file as it stands). Account ids are
+# masked, and no NAV or dollar position size is in the answer.
+
+@app.get("/api/risk/alerts")
+def risk_alerts():
+    accounts = _load_all_accounts(with_snapshots=False)
+    if not accounts:
+        return jsonify({"empty": True, "as_of": "", "accounts": [], "notes": []})
+    try:
+        out = evaluate_risk_alerts(accounts, _read_risk_settings(),
+                                   _read_position_settings(), _read_quotes_cache())
+    except Exception:  # noqa: BLE001 - a statement shape this port has not met
+        # A consumer must be able to tell "could not judge" from "nothing is
+        # over a line"; an empty list here would read as all clear.
+        app.logger.exception("[risk-alerts] evaluation failed")
+        return jsonify({"error": "风险结论计算失败，看服务日志"}), 500
+    out["generated_at"] = datetime.now(timezone.utc).isoformat()
+    return jsonify(out)
 
 
 @app.get("/api/settings/risk")

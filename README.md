@@ -100,6 +100,22 @@
 （`uploads/.risk_settings.json`，gitignore，跟仓位区间同一个理由：手机和电脑看到同一套），**留空 = 用默认值**，
 所以以后改了默认值，没动过的线会跟着变。账号也只存在这个文件里，不进仓库。
 
+**给通知用的同一份结论**：`GET /api/risk/alerts`。面板的规则是在浏览器里算的，页面不开就没有结论；
+要让手机在「某张 put 刚到止损线」「断路器刚跳」的时候响，得有个不靠页面的地方算出同样的东西。
+`parser/risk_alerts.py` 是 `risk.js` 的逐函数移植，不加规则也不加线，读同一批报表和同一份设置。
+
+它返回每个账户的红黄绿、面板折叠时那一行摘要、以及把结论拆开的条目清单。每条带一个 key
+（`put:red:SOXL:18DEC26:80`、`breaker:2`、`line:single:SOXL`）：key 只含规则和仓位，不含每天在变的数字，
+所以通知的一方拿前后两份的 key 一比就知道哪些是今天新出现的、哪些是一直挂着的。put 从预警升到止损、
+断路器从一级升到二级算新事件。账号按页面的方式打码，返回里没有净值和美元仓位。
+
+没移植的：合并列（每条线都按账户判，合并比值不可能在所有账户都没超的时候超线）、止盈提醒和目标价
+（那是该收的提醒，不是报警）。
+
+**改 `risk.js` 的规则或默认线，要同步改 `parser/risk_alerts.py`**，反过来也一样。
+`tests/test_risk_alerts.py` 把两边按在一起：同一批随机账户分别让 node 跑 `risk.js`、Python 跑移植版，
+逐字段比结论。没装 node 时这条会跳过。
+
 ### 关于「13F 对照」的口径
 
 数据是 [Dataroma](https://www.dataroma.com/m/managers.php) 整理的 **Form 13F-HR**，
@@ -460,6 +476,8 @@ Python，那边没装依赖：
 `tests/test_app_features.py` 覆盖快照留存、自动同步的调度判定，以及超时后保留
 reference code 接着取 —— 全部用假的 IBKR 应答，不连网。
 `tests/test_risk_gate.py` 覆盖风险闸门设置的校验 / 读写。
+`tests/test_risk_alerts.py` 覆盖 `/api/risk/alerts`：最要紧的一条是拿 node 跑 `risk.js`、和 Python 移植版在
+400 组随机账户上逐字段比结论（需要 node，没有就跳过）；其余是压线、断路器、账户类型这些边界。
 `tests/test_quotes.py` 覆盖 Delta 面板的取价：日线按交易所时区定日期、只取报表当天或之前的收盘价、
 要取哪些代码、缓存 / 失败重试 —— 全部用假的 fetch，不连 Yahoo。
 
@@ -497,6 +515,7 @@ ibkr-portfolio/
 │   ├── quotes.py           # Delta 面板的正股收盘价：只有期权的标的从 Yahoo 取报表当天的
 │   ├── flex_fetch.py       # 刷新按钮走的 Flex API 拉取
 │   ├── returns.py          # IRR / 年化回报率计算
+│   ├── risk_alerts.py      # 风险闸门结论的服务器端移植（给通知用，与 risk.js 逐字段对齐）
 │   └── targets.py          # 止盈目标价：对着快照判到价、减仓、作废
 ├── tests/test_parsers.py   # 解析器回归测试（pytest，CSV 夹具）
 ├── scripts/
