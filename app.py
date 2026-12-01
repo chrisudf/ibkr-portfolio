@@ -27,7 +27,7 @@ from parser.flex_fetch import (FLEX_BUDGET_SEC, FLEX_CONFIG_NOTES,
                                parse_accounts_env, poll_statement)
 from parser.dataroma import fetch_all as fetch_all_13f
 from parser.quotes import needed_closes, refresh_after, resolve_closes
-from parser import cta_state
+from parser import cta_state, notify
 from parser.risk_alerts import evaluate as evaluate_risk_alerts
 from parser.ibkr_flex_csv import describe_sections
 from parser.snapshots import MAX_KEEP, load_snapshots, record_snapshot
@@ -639,17 +639,17 @@ def _read_risk_settings() -> dict:
 # from the statements and the quotes cache file as it stands). Account ids are
 # masked, and no NAV or dollar position size is in the answer.
 
-@app.get("/api/risk/alerts")
-def risk_alerts():
+def _risk_alerts_payload() -> tuple[dict, int]:
+    """The endpoint's answer, for the route and for the mail notifier."""
     # The market block comes from the cached read only (see _refresh_market):
-    # this endpoint stays network-free, and a stale read says so instead of
-    # raising old states as new.
+    # this stays network-free, and a stale read says so instead of raising
+    # old states as new.
     market = cta_state.market_section(_read_market_cache(),
                                       datetime.now(timezone.utc).date())
     accounts = _load_all_accounts(with_snapshots=False)
     if not accounts:
-        return jsonify({"empty": True, "as_of": "", "accounts": [], "notes": [],
-                        "market": market})
+        return {"empty": True, "as_of": "", "accounts": [], "notes": [],
+                "market": market}, 200
     try:
         out = evaluate_risk_alerts(accounts, _read_risk_settings(),
                                    _read_position_settings(), _read_quotes_cache())
@@ -657,10 +657,63 @@ def risk_alerts():
         # A consumer must be able to tell "could not judge" from "nothing is
         # over a line"; an empty list here would read as all clear.
         app.logger.exception("[risk-alerts] evaluation failed")
-        return jsonify({"error": "风险结论计算失败，看服务日志"}), 500
+        return {"error": "风险结论计算失败，看服务日志"}, 500
     out["market"] = market
     out["generated_at"] = datetime.now(timezone.utc).isoformat()
-    return jsonify(out)
+    return out, 200
+
+
+@app.get("/api/risk/alerts")
+def risk_alerts():
+    payload, status = _risk_alerts_payload()
+    return jsonify(payload), status
+
+
+# --- Mail when something new is over a line ---------------------------------
+#
+# The consumer of the verdict above (parser/notify.py has the rules): every
+# NOTIFY_EVERY_SEC the scheduler loop computes the verdict, compares its keys
+# with the last ones seen, and mails through Resend when a new one appears.
+# Off unless NOTIFY_RESEND_API_KEY and NOTIFY_EMAIL_TO are set; it rides the
+# AUTO_SYNC scheduler thread, so it also needs AUTO_SYNC daily/weekly.
+
+NOTIFY_STATE_FILE = UPLOAD_DIR / ".notify_state.json"
+NOTIFY_EVERY_SEC = 10 * 60
+NOTIFY_RESEND_API_KEY = os.environ.get("NOTIFY_RESEND_API_KEY", "").strip()
+NOTIFY_EMAIL_FROM = os.environ.get("NOTIFY_EMAIL_FROM", "onboarding@resend.dev").strip()
+NOTIFY_EMAIL_TO = os.environ.get("NOTIFY_EMAIL_TO", "").strip()
+_notify_last = 0.0
+
+
+def _notify_tick(now: float | None = None) -> str:
+    """One look. Returns "" (off / not due), "quiet", "sent" or "failed"."""
+    global _notify_last
+    if not (NOTIFY_RESEND_API_KEY and NOTIFY_EMAIL_TO):
+        return ""
+    now = time.time() if now is None else now
+    if now - _notify_last < NOTIFY_EVERY_SEC:
+        return ""
+    _notify_last = now
+    try:
+        with NOTIFY_STATE_FILE.open(encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        state = None
+    payload, status = _risk_alerts_payload()
+    mail, new_state = (notify.plan(state, None, payload.get("error", "HTTP 500"))
+                       if status != 200 else notify.plan(state, payload))
+    if mail:
+        try:
+            notify.send_resend(NOTIFY_RESEND_API_KEY, NOTIFY_EMAIL_FROM, NOTIFY_EMAIL_TO,
+                               mail["subject"], mail["text"])
+        except notify.NotifyError as exc:
+            # State is not advanced: the same mail is tried on the next look.
+            app.logger.warning("[notify] send failed: %s", exc)
+            return "failed"
+        app.logger.info("[notify] sent: %s", mail["subject"])
+    if new_state != state:
+        _atomic_write_json(NOTIFY_STATE_FILE, new_state)
+    return "sent" if mail else "quiet"
 
 
 # --- Where the trend followers stand (CTA replica + VIX term structure) -----
@@ -1786,6 +1839,10 @@ def _auto_sync_loop() -> None:
             _refresh_market()          # a no-op until the cache is past its TTL
         except Exception:
             app.logger.exception("[market] loop error")
+        try:
+            _notify_tick()             # a no-op unless configured and due
+        except Exception:
+            app.logger.exception("[notify] loop error")
 
 
 if AUTO_SYNC in ("daily", "weekly"):

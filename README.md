@@ -131,6 +131,15 @@
 `GET /api/market/cta` 被调用时也会刷新。`/api/risk/alerts` 只读缓存，仍然不联网；缓存里的收盘日超过 5 天就只写 note、不报条目。
 刷新失败时保留上一次的数据，15 分钟内不重试。页面上还没有显示这一段。
 
+**发邮件的一方**：`parser/notify.py`。调度线程每 10 分钟算一次上面的结论，跟上次看到的 key 比较，
+有新 key 就通过 Resend 发一封邮件，列出新出现的、一直在线的和自上一封以来已解除的条目。数字在变但 key 不变
+（比如 put 平仓倍数从 3.1 涨到 3.4）不发；预警升到止损、断路器升档、解除后又出现，都算新事件。
+只有解除不单独发，留到下一封里列出。第一次运行会把当前在线的条目作为基线发一封。结论算不出来时发一封，
+恢复后再发一封，中间不重复。发送失败时不更新状态，下一轮重试。
+
+在 `scripts/sync.env` 里设 `NOTIFY_RESEND_API_KEY` 和 `NOTIFY_EMAIL_TO` 才会开启（见 `sync.env.example`），
+并且要求 `AUTO_SYNC` 是开着的。看过的 key 记在 `uploads/.notify_state.json`。
+
 **改 `risk.js` 的规则或默认线，要同步改 `parser/risk_alerts.py`**，反过来也一样。
 `tests/test_risk_alerts.py` 把两边按在一起：同一批随机账户分别让 node 跑 `risk.js`、Python 跑移植版，
 逐字段比结论。没装 node 时这条会跳过。
@@ -499,6 +508,8 @@ reference code 接着取 —— 全部用假的 IBKR 应答，不连网。
 400 组随机账户上逐字段比结论（需要 node，没有就跳过）；其余是压线、断路器、账户类型这些边界。
 `tests/test_cta_state.py` 覆盖市场段：EWMA / 仓位 / 分位 / 翻转位的算术、三种状态的边界、VIX 缺失、
 数据过期不报、刷新的 TTL 和失败退避，以及 alerts 只读缓存不取数 —— 全部用假的 fetch。
+`tests/test_notify.py` 覆盖提醒邮件：基线、数字变动不发、升级算新事件、解除留到下一封、算不出来只发一次、
+发送失败保留状态，以及 Resend 请求的格式 —— 发送器是假的，不连网。
 `tests/test_quotes.py` 覆盖 Delta 面板的取价：日线按交易所时区定日期、只取报表当天或之前的收盘价、
 要取哪些代码、缓存 / 失败重试 —— 全部用假的 fetch，不连 Yahoo。
 
@@ -538,6 +549,7 @@ ibkr-portfolio/
 │   ├── returns.py          # IRR / 年化回报率计算
 │   ├── risk_alerts.py      # 风险闸门结论的服务器端移植（给通知用，与 risk.js 逐字段对齐）
 │   ├── cta_state.py        # CTA 复制模型 + VIX 期限结构 → 三种市场状态（alerts 的 market 段）
+│   ├── notify.py           # alerts 的消费方：有新 key 就经 Resend 发邮件
 │   └── targets.py          # 止盈目标价：对着快照判到价、减仓、作废
 ├── tests/test_parsers.py   # 解析器回归测试（pytest，CSV 夹具）
 ├── scripts/
