@@ -27,6 +27,7 @@ from parser.flex_fetch import (FLEX_BUDGET_SEC, FLEX_CONFIG_NOTES,
                                parse_accounts_env, poll_statement)
 from parser.dataroma import fetch_all as fetch_all_13f
 from parser.quotes import needed_closes, refresh_after, resolve_closes
+from parser import cta_state
 from parser.risk_alerts import evaluate as evaluate_risk_alerts
 from parser.ibkr_flex_csv import describe_sections
 from parser.snapshots import MAX_KEEP, load_snapshots, record_snapshot
@@ -640,9 +641,15 @@ def _read_risk_settings() -> dict:
 
 @app.get("/api/risk/alerts")
 def risk_alerts():
+    # The market block comes from the cached read only (see _refresh_market):
+    # this endpoint stays network-free, and a stale read says so instead of
+    # raising old states as new.
+    market = cta_state.market_section(_read_market_cache(),
+                                      datetime.now(timezone.utc).date())
     accounts = _load_all_accounts(with_snapshots=False)
     if not accounts:
-        return jsonify({"empty": True, "as_of": "", "accounts": [], "notes": []})
+        return jsonify({"empty": True, "as_of": "", "accounts": [], "notes": [],
+                        "market": market})
     try:
         out = evaluate_risk_alerts(accounts, _read_risk_settings(),
                                    _read_position_settings(), _read_quotes_cache())
@@ -651,8 +658,60 @@ def risk_alerts():
         # over a line"; an empty list here would read as all clear.
         app.logger.exception("[risk-alerts] evaluation failed")
         return jsonify({"error": "风险结论计算失败，看服务日志"}), 500
+    out["market"] = market
     out["generated_at"] = datetime.now(timezone.utc).isoformat()
     return jsonify(out)
+
+
+# --- Where the trend followers stand (CTA replica + VIX term structure) -----
+#
+# Market-wide, not per account, and not a port of anything in risk.js: the
+# states and their lines live in parser/cta_state.py. Reading them takes four
+# Yahoo series (QQQ, SPY, ^VIX, ^VIX3M — no account data leaves), so the read
+# is cached and refreshed at most every MARKET_TTL_SEC: by the scheduler loop
+# when AUTO_SYNC is on (so an unattended droplet stays current), and by
+# GET /api/market/cta when someone asks. /api/risk/alerts only reads the file.
+
+MARKET_CACHE = UPLOAD_DIR / ".market_cache.json"
+MARKET_TTL_SEC = 3 * 3600
+_market_lock = Lock()
+
+
+def _read_market_cache() -> dict | None:
+    try:
+        with MARKET_CACHE.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def _refresh_market(force: bool = False) -> dict | None:
+    """Refetch when the cache is past its TTL. A failure keeps the last good
+    read and stamps `tried_at`, so a Yahoo outage is not asked every minute."""
+    with _market_lock:
+        cached = _read_market_cache()
+        now = time.time()
+        if not force and not cta_state.needs_refresh(cached, now, MARKET_TTL_SEC):
+            return cached
+        try:
+            fresh = cta_state.compute(now)
+        except Exception as exc:  # noqa: BLE001 - keep the last good read
+            app.logger.warning("[market] refresh failed: %s", exc)
+            fresh = {**(cached or {}), "tried_at": now, "last_error": str(exc)}
+        try:
+            _atomic_write_json(MARKET_CACHE, fresh)
+        except OSError:
+            app.logger.exception("[market] cache write failed")
+        return cta_state.snapshot_for(fresh)
+
+
+@app.get("/api/market/cta")
+def market_cta():
+    market = _refresh_market()
+    section = cta_state.market_section(market, datetime.now(timezone.utc).date())
+    return jsonify({"source": "Yahoo Finance", **section,
+                    "fetched_at": (market or {}).get("fetched_at")})
 
 
 @app.get("/api/settings/risk")
@@ -1723,6 +1782,10 @@ def _auto_sync_loop() -> None:
             _auto_sync_tick(datetime.now(timezone.utc))
         except Exception:
             app.logger.exception("[auto-sync] loop error")
+        try:
+            _refresh_market()          # a no-op until the cache is past its TTL
+        except Exception:
+            app.logger.exception("[market] loop error")
 
 
 if AUTO_SYNC in ("daily", "weekly"):

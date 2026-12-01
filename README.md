@@ -112,6 +112,25 @@
 没移植的：合并列（每条线都按账户判，合并比值不可能在所有账户都没超的时候超线）、止盈提醒和目标价
 （那是该收的提醒，不是报警）。
 
+**市场段（`market`）**：同一个接口还带一段不分账户的市场状态，来自 `parser/cta_state.py`。
+它把 [cta-replicator](https://github.com/chrisudf/cta-replicator) 的趋势跟踪复制模型（QQQ 代 NQ、SPY 代 ES）
+加上 VIX/VIX3M 期限结构，把每个指数归到三种状态之一：
+
+| 状态 | 条件 | 色 |
+|---|---|---|
+| `selling` 正在卖 | VIX/VIX3M ≥ 1（倒挂），且 1/3/6 个月信号至少一个已翻空 | 红 |
+| `loaded` 满仓待破 | 仓位在自身 10 年第 90 分位以上，且离最近的 1/3/6 个月翻转位不到 3% | 黄 |
+| `exhausted` 卖得差不多了 | 仓位在第 20 分位以下，EWMA 波动率比近 63 日峰值回落 ≥ 5%，VIX 未倒挂 | 绿 |
+
+其余是 `neutral`，不报。VIX 取不到时，需要 VIX 的两个状态记为 `unknown` 并写进 notes，不当作没事。
+条目 key 是 `cta:<状态>:<代码>`，跟账户条目一样只含规则和代码。这些线是 `cta_state.py` 自己的，
+`risk.js` 里没有对应，所以不在对拍测试里。
+
+取数要连 Yahoo（只发 QQQ、SPY、^VIX、^VIX3M 四个代码，不带任何账户信息），所以结果缓存在
+`uploads/.market_cache.json`，最多每 3 小时刷新一次：`AUTO_SYNC` 打开时调度线程会顺手刷新，
+`GET /api/market/cta` 被调用时也会刷新。`/api/risk/alerts` 只读缓存，仍然不联网；缓存里的收盘日超过 5 天就只写 note、不报条目。
+刷新失败时保留上一次的数据，15 分钟内不重试。页面上还没有显示这一段。
+
 **改 `risk.js` 的规则或默认线，要同步改 `parser/risk_alerts.py`**，反过来也一样。
 `tests/test_risk_alerts.py` 把两边按在一起：同一批随机账户分别让 node 跑 `risk.js`、Python 跑移植版，
 逐字段比结论。没装 node 时这条会跳过。
@@ -478,6 +497,8 @@ reference code 接着取 —— 全部用假的 IBKR 应答，不连网。
 `tests/test_risk_gate.py` 覆盖风险闸门设置的校验 / 读写。
 `tests/test_risk_alerts.py` 覆盖 `/api/risk/alerts`：最要紧的一条是拿 node 跑 `risk.js`、和 Python 移植版在
 400 组随机账户上逐字段比结论（需要 node，没有就跳过）；其余是压线、断路器、账户类型这些边界。
+`tests/test_cta_state.py` 覆盖市场段：EWMA / 仓位 / 分位 / 翻转位的算术、三种状态的边界、VIX 缺失、
+数据过期不报、刷新的 TTL 和失败退避，以及 alerts 只读缓存不取数 —— 全部用假的 fetch。
 `tests/test_quotes.py` 覆盖 Delta 面板的取价：日线按交易所时区定日期、只取报表当天或之前的收盘价、
 要取哪些代码、缓存 / 失败重试 —— 全部用假的 fetch，不连 Yahoo。
 
@@ -516,6 +537,7 @@ ibkr-portfolio/
 │   ├── flex_fetch.py       # 刷新按钮走的 Flex API 拉取
 │   ├── returns.py          # IRR / 年化回报率计算
 │   ├── risk_alerts.py      # 风险闸门结论的服务器端移植（给通知用，与 risk.js 逐字段对齐）
+│   ├── cta_state.py        # CTA 复制模型 + VIX 期限结构 → 三种市场状态（alerts 的 market 段）
 │   └── targets.py          # 止盈目标价：对着快照判到价、减仓、作废
 ├── tests/test_parsers.py   # 解析器回归测试（pytest，CSV 夹具）
 ├── scripts/

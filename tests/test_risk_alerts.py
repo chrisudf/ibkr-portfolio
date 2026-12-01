@@ -454,13 +454,16 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "RISK_SETTINGS_FILE", tmp_path / ".risk_settings.json")
     monkeypatch.setattr(app_module, "POSITION_SETTINGS_FILE", tmp_path / ".position_settings.json")
     monkeypatch.setattr(app_module, "QUOTES_CACHE", tmp_path / ".quotes_cache.json")
+    monkeypatch.setattr(app_module, "MARKET_CACHE", tmp_path / ".market_cache.json")
     return app_module.app.test_client(), tmp_path
 
 
 def test_endpoint_reads_statements_and_settings(client):
     c, d = client
-    assert c.get("/api/risk/alerts").get_json() == {
+    empty = c.get("/api/risk/alerts").get_json()
+    assert {k: empty[k] for k in ("empty", "as_of", "accounts", "notes")} == {
         "empty": True, "as_of": "", "accounts": [], "notes": []}
+    assert empty["market"]["items"] == [] and empty["market"]["notes"]
     (d / f"{A}.json").write_text(json.dumps(
         book(options=[put("SOXL", "18DEC26", 80, -5, 5, 16)])), encoding="utf-8")
     (d / ".risk_settings.json").write_text(json.dumps(
