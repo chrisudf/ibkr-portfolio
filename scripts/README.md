@@ -32,8 +32,8 @@ bash scripts/pull_from_droplet.sh
 拉两个账户的 JSON + snapshots、`.position_settings.json`、`.risk_settings.json`，覆盖前把本地旧文件
 备份到 `uploads/.backup-before-pull/`；某个文件拉失败（ssh 不通、文件不存在）就保留本地那份。
 
-**droplet 上没有 `deploy` 用户**，只能用 `root@167.71.193.42`（脚本默认值；要换主机就设
-`DROPLET_HOST=user@host`）。下面「一次性配置」里的 `deploy@` 是给新建 droplet 的建议，不是现状。
+服务器地址不写在仓库里：脚本先读环境变量 `DROPLET_HOST=user@host`，没有就读 `scripts/sync.env`
+（gitignore）里的 `DROPLET_HOST=` 那一行，都没有就报错退出。**droplet 上没有 `deploy` 用户**，只能用 `root@`。下面「一次性配置」里的 `deploy@` 是给新建 droplet 的建议，不是现状。
 
 `exec -T cat` 而不是 `docker compose cp`：不在 droplet 上落中间文件，也就不会忘了删。
 
