@@ -8,9 +8,17 @@ HOST="${DROPLET_HOST:-root@167.71.193.42}"   # no 'deploy' user exists on the dr
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/uploads"
 BACKUP="$DEST/.backup-before-pull"
-FILES=(U17456181.json U17456181.snapshots.jsonl
-       U22846783.json U22846783.snapshots.jsonl
-       .position_settings.json .risk_settings.json)
+# Account files are named after the IBKR account id. The ids are not written
+# here (the repo is public): the droplet is asked which ones exist.
+mapfile -t ACCOUNT_FILES < <(
+  ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST" \
+    "cd /opt/ibkr-portfolio/deploy && docker compose exec -T app sh -c 'cd /app/uploads && ls U*.json U*.snapshots.jsonl 2>/dev/null'" \
+  | tr -d '\r' | grep -E '^U[0-9A-Za-z]+\.(json|snapshots\.jsonl)$' || true)
+if [ "${#ACCOUNT_FILES[@]}" -eq 0 ]; then
+  echo "no account files listed on $HOST (ssh failed or uploads/ is empty); nothing pulled" >&2
+  exit 1
+fi
+FILES=("${ACCOUNT_FILES[@]}" .position_settings.json .risk_settings.json)
 
 mkdir -p "$BACKUP"
 for f in "${FILES[@]}"; do
