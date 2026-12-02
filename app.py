@@ -36,7 +36,7 @@ from parser.targets import evaluate_targets
 BASE_DIR = Path(__file__).parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
-# Per-account state files: uploads/U17456181.json etc.
+# Per-account state files: uploads/U1111111.json etc.
 # Legacy single-file (last_portfolio.json) is still read for backward compat.
 LEGACY_STATE_FILE = UPLOAD_DIR / "last_portfolio.json"
 
