@@ -9,10 +9,13 @@ flips, and how loaded it is against its own history are all computable. What
 that buys is a rule decided in advance instead of a call made in the moment.
 Each index is put in one of three states:
 
-  loaded     (amber) the model is near max long against its own 10 years and
-             the price is within LOADED_FLIP_PCT of the next signal that would
-             flip. A break is where mechanical selling is largest, and while
-             vol is still low it is also when a hedge is cheapest.
+  loaded     (info)  the model's exposure is in the top LOADED_PCTL of its own
+             10 years and the price is within LOADED_FLIP_PCT of the next
+             signal that would flip. A break from here is where mechanical
+             selling is largest and a hedge is cheap, but it is NOT a warning:
+             over 2016-2026 the 20 sessions after a loaded day fell 5% or more
+             LESS often than after an average day (QQQ 5% vs 24%, SPY 8% vs
+             15%) -- a calm, steady uptrend. So it is a note, never an item.
   selling    (red)   VIX is above VIX3M (inverted term structure) and the
              trend has already turned on at least one of the 1/3/6-month
              signals: trend followers and vol-target funds are selling now.
@@ -22,7 +25,7 @@ Each index is put in one of three states:
              VOL_DECLINE, and VIX is not inverted. Most of the mechanical
              selling is done; the next mechanical flow is more likely a buy.
 
-Anything else is "neutral" and raises nothing. These thresholds are this
+Only selling and exhausted become alert items; anything else raises nothing. These thresholds are this
 module's own (risk.js has no market rules), chosen to match the rules the
 cta-replicator report already prints: rule 1 = loaded, rule 2 = exhausted.
 
@@ -35,9 +38,16 @@ plain Python because this app does not ship pandas:
   signal_L   = sign(close / close L sessions ago - 1), L in 21/63/126/252
   composite  = mean of the four signals
   leverage   = min(TARGET_VOL / EWMA vol, MAX_LEV), EWMA lambda 0.94
-  position   = clip(composite * leverage, -1, 1)
+  exposure   = composite * leverage        (unclipped, up to +-MAX_LEV)
+  position   = clip(exposure, -1, 1)
 
-on dividend-adjusted daily closes (cta-replicator uses yfinance auto_adjust),
+The percentile ranks the EXPOSURE, not the clipped position: the position
+sits at its +1 cap on ~28% (QQQ) / ~50% (SPY) of the last 10 years, so a
+mid-rank of the clipped value tops out near 86 / 75 and "loaded" (>= 90) could
+never fire. The unclipped exposure separates "just full" from "2x over".
+Below the cap the two are the same number, so the exhausted end is unchanged.
+
+All of it on dividend-adjusted daily closes (cta-replicator uses yfinance auto_adjust),
 QQQ standing in for NQ and SPY for ES. The percentile is a mid-rank over the
 last PCTL_WINDOW sessions. Checked against cta-replicator's pandas code on
 random series (positions, percentile and flip levels agree to 1e-14) and on
@@ -175,24 +185,30 @@ def ewma_vols(closes: list[float]) -> list[float | None]:
     return out
 
 
-def positions(closes: list[float]) -> tuple[list[float | None], list[float | None]]:
-    """(position, vol) per session. Before 252 sessions the composite averages
-    only the signals that exist, as pandas' mean skips NaN."""
+def exposures(closes: list[float]) -> tuple[list[float | None], list[float | None]]:
+    """(unclipped exposure, vol) per session. Before 252 sessions the composite
+    averages only the signals that exist, as pandas' mean skips NaN."""
     vols = ewma_vols(closes)
-    pos: list[float | None] = []
+    exp: list[float | None] = []
     for i, px in enumerate(closes):
         sigs = [_sign(px / closes[i - lb] - 1.0) for lb in LOOKBACKS.values() if i >= lb]
         vol = vols[i]
         if not sigs or not vol:
-            pos.append(None)
+            exp.append(None)
             continue
-        lev = min(TARGET_VOL / vol, MAX_LEV)
-        pos.append(max(-1.0, min(1.0, sum(sigs) / len(sigs) * lev)))
-    return pos, vols
+        exp.append(sum(sigs) / len(sigs) * min(TARGET_VOL / vol, MAX_LEV))
+    return exp, vols
 
 
-def percentile(pos: list[float | None]) -> float | None:
-    window = [p for p in pos if p is not None][-PCTL_WINDOW:]
+def positions(closes: list[float]) -> tuple[list[float | None], list[float | None]]:
+    """(position, vol) per session: the exposure clipped to [-1, 1]."""
+    exp, vols = exposures(closes)
+    return [None if e is None else max(-1.0, min(1.0, e)) for e in exp], vols
+
+
+def percentile(series: list[float | None]) -> float | None:
+    """Mid-rank of the last value within the last PCTL_WINDOW (pass exposures)."""
+    window = [p for p in series if p is not None][-PCTL_WINDOW:]
     if len(window) < MIN_PCTL_SESSIONS:
         return None
     x = window[-1]
@@ -219,7 +235,7 @@ def index_model(rows: list[tuple[str, float]]) -> dict:
     closes = [px for _, px in rows]
     if len(closes) < max(LOOKBACKS.values()) + VOL_PEAK_SESSIONS:
         raise QuoteError("history too short")
-    pos, vols = positions(closes)
+    exp, vols = exposures(closes)
     recent = vols[-VOL_PEAK_SESSIONS:]
     peak_i = max(range(len(recent)), key=lambda i: recent[i] or 0.0)
     peak = recent[peak_i] or 0.0
@@ -227,8 +243,9 @@ def index_model(rows: list[tuple[str, float]]) -> dict:
     return {
         "as_of": rows[-1][0],
         "close": round(closes[-1], 2),
-        "position": round(pos[-1], 4),
-        "percentile": None if (p := percentile(pos)) is None else round(p, 1),
+        "position": round(max(-1.0, min(1.0, exp[-1])), 4),
+        "exposure": round(exp[-1], 4),
+        "percentile": None if (p := percentile(exp)) is None else round(p, 1),
         "vol": round(vol, 4),
         "vol_peak": round(peak, 4),
         "vol_peak_date": rows[len(rows) - VOL_PEAK_SESSIONS + peak_i][0],
@@ -259,13 +276,14 @@ def classify(m: dict, vix: dict | None) -> dict:
         n, d = nearest
         cheap = (vix is not None and vix["vix"] < CHEAP_HEDGE_VIX)
         return {"state": "loaded",
-                "reason": f"仓位第 {pct:.0f} 分位，离{LOOKBACK_ZH[n]}翻转位 "
+                "reason": f"敞口第 {pct:.0f} 分位，离{LOOKBACK_ZH[n]}翻转位 "
                           f"{flips[n]['level']:.2f} 只有 {d:.1f}%"
-                          + (f"；VIX {vix['vix']:.1f}，对冲便宜" if cheap else "")}
+                          + (f"；VIX {vix['vix']:.1f}，对冲便宜" if cheap else "")
+                          + "；历史上之后 20 天跌 ≥5% 的概率低于平时，只作提示"}
     if (pct is not None and pct <= EXHAUSTED_PCTL and m["vol_off_peak"] >= VOL_DECLINE
             and ratio is not None and ratio < VIX_INVERTED):
         return {"state": "exhausted",
-                "reason": f"仓位第 {pct:.0f} 分位，波动率 {m['vol']:.0%} 比 "
+                "reason": f"敞口第 {pct:.0f} 分位，波动率 {m['vol']:.0%} 比 "
                           f"{m['vol_peak_date'][5:].replace('-', '/')} 的峰值 "
                           f"{m['vol_peak']:.0%} 回落 {m['vol_off_peak']:.0%}，"
                           f"VIX/VIX3M {ratio:.2f} 未倒挂"}
@@ -309,12 +327,12 @@ def compute(now: float | None = None,
 
 # --- What the alerts endpoint shows ----------------------------------------
 
-_TONE = {"selling": "red", "loaded": "amber", "exhausted": "green"}
+_TONE = {"selling": "red", "exhausted": "green"}     # loaded is a note, not an item
 _ACTION = {
     "selling": "CTA/波动率目标基金正在卖：不加仓，按止损执行",
-    "loaded": "CTA 满仓且离翻转位近：破位时机械卖盘最大，对冲趁现在",
     "exhausted": "CTA 卖盘基本卖完：下一笔机械流量更可能是买入",
 }
+_LOADED_NOTE = "CTA 满仓、离翻转位近（提示，不是报警）：真破位时机械卖盘最大，现在对冲成本低"
 
 
 def market_section(market: dict | None, today: date) -> dict:
@@ -341,7 +359,7 @@ def market_section(market: dict | None, today: date) -> dict:
     items, state = [], {}
     for sym, m in market["indexes"].items():
         state[sym] = {
-            "state": m["state"], "position": m["position"],
+            "state": m["state"], "position": m["position"], "exposure": m.get("exposure"),
             "percentile": m["percentile"], "vol": m["vol"],
             "vol_off_peak": m["vol_off_peak"],
             "flips": {n: {"level": f["level"], "distance_pct": f["distance_pct"]}
@@ -349,11 +367,13 @@ def market_section(market: dict | None, today: date) -> dict:
         }
         if m["state"] == "unknown":
             notes.append(f"{sym}: {m['reason']}")
+        if m["state"] == "loaded" and not stale:
+            notes.append(f"{sym} {_LOADED_NOTE}（{m['reason']}）")
         tone = _TONE.get(m["state"])
         if tone and not stale:
             items.append({"key": f"cta:{m['state']}:{sym}", "tone": tone,
                           "text": f"{sym} {_ACTION[m['state']]}（{m['reason']}）"})
-    order = {"red": 0, "amber": 1, "green": 2}
+    order = {"red": 0, "green": 1}
     items.sort(key=lambda it: order[it["tone"]])
     return {"as_of": market.get("as_of", ""), "vix": market.get("vix"),
             "state": state, "items": items, "notes": notes}

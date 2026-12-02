@@ -99,6 +99,22 @@ def test_position_with_uncapped_leverage_and_mixed_signals():
     assert pos[-1] == pytest.approx(want)
 
 
+def test_exposure_is_unclipped_and_position_is_its_clip():
+    up = [100 * 1.001 ** i for i in range(300)]
+    exp, vols = cs.exposures(up)
+    assert exp[-1] == pytest.approx(cs.MAX_LEV)          # 4/4 long x leverage cap 2
+    assert cs.positions(up)[0][-1] == 1.0
+
+
+def test_loaded_can_fire_when_the_position_sits_at_its_cap_for_long():
+    # Half the window clipped at +1 (as SPY): the clipped position's mid-rank
+    # tops out near 75 and loaded (>= 90) could never fire; the exposure's can.
+    pos_like = [0.0] * 1260 + [1.0] * 1260
+    assert cs.percentile(pos_like) < cs.LOADED_PCTL
+    exp_like = [0.0] * 1260 + [1.0 + i / 1260 for i in range(1260)]
+    assert cs.percentile(exp_like) > 99
+
+
 def test_percentile_is_mid_rank_over_the_window():
     pos = [None] * 5 + [0.0] * 200 + [1.0] * 100 + [0.5]
     # 200 below, 1 equal (itself), window 301
@@ -198,6 +214,17 @@ def test_market_section_keys_tones_and_order():
     assert [(i["key"], i["tone"]) for i in sec["items"]] == [
         ("cta:selling:SPY", "red"), ("cta:exhausted:QQQ", "green")]
     assert sec["state"]["QQQ"]["state"] == "exhausted" and not sec["notes"]
+
+
+def test_loaded_is_a_note_never_an_item():
+    mk = _market()
+    mk["indexes"]["QQQ"]["state"] = "loaded"
+    sec = cs.market_section(mk, date(2026, 12, 1))
+    assert [i["key"] for i in sec["items"]] == ["cta:selling:SPY"]
+    assert sec["state"]["QQQ"]["state"] == "loaded"
+    assert any(n.startswith("QQQ CTA 满仓") and "不是报警" in n for n in sec["notes"])
+    stale = cs.market_section({**mk, "as_of": "2026-11-20"}, date(2026, 12, 1))
+    assert not any("满仓" in n for n in stale["notes"])
 
 
 def test_stale_market_raises_nothing_and_says_why():
