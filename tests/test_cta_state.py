@@ -166,8 +166,8 @@ def test_loaded_is_high_percentile_close_above_a_flip():
 
 
 def test_exhausted_needs_a_short_position_vol_off_peak_and_no_inversion():
-    ex = cs.classify(_model(12, [-8, -8, -11, 7], 0.07, pos=-0.5), VIX_OK)
-    assert ex["state"] == "exhausted" and "离满空只剩 0.50" in ex["reason"]
+    ex = cs.classify(_model(12, [-8, -8, -11, 7], 0.07, pos=-0.2), VIX_OK)
+    assert ex["state"] == "exhausted" and "仓位 -0.20（已转空）" in ex["reason"]
     assert cs.classify(_model(12, [-8, -8, -11, 7], 0.04, pos=-0.6), VIX_OK)["state"] == "neutral"
     assert cs.classify(_model(12, [-8, -8, -11, 7], 0.07, pos=-0.6), VIX_INV)["state"] == "selling"
 
@@ -176,7 +176,7 @@ def test_flat_position_at_a_low_percentile_is_not_exhausted():
     # 2026-03-11 SPY: position 0.00 ranked low (the model is long ~77% of days)
     # yet sold down to -0.57 by 3/25. A low rank is "not long", not "sold out".
     assert cs.classify(_model(5, [-8, -8, -11, 7], 0.07, pos=0.0), VIX_OK)["state"] == "neutral"
-    assert cs.classify(_model(5, [-8, -8, -11, 7], 0.07, pos=-0.49), VIX_OK)["state"] == "neutral"
+    assert cs.classify(_model(5, [-8, -8, -11, 7], 0.07, pos=-0.19), VIX_OK)["state"] == "neutral"
 
 
 def test_missing_vix_is_unknown_not_all_clear():

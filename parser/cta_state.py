@@ -22,13 +22,21 @@ Each index is put in one of three states:
              not the model's own flow: QQQ 2026-11-17..27 was "selling" while
              the model moved only -0.23 -> -0.24. Puts are expensive by then —
              no new risk, run the stops.
-  exhausted  (green) the model's position is at or below EXHAUSTED_POS (at most
-             half a unit left before max short), realized vol has come off its
-             recent peak by at least VOL_DECLINE, and VIX is not inverted: CTA
-             has little left to sell. Over 2016-2026 the position fell another
-             0.25 within 10 sessions on 0% of such days. It is about CTA flow,
-             not price: the 20 sessions after still fell 5% or more on 28-29%
-             of them (vs 24% / 15% on an average day).
+  exhausted  (green) the model is net short (position <= EXHAUSTED_POS),
+             realized vol has come off its recent peak by at least VOL_DECLINE,
+             and VIX is not inverted: CTA is unlikely to sell much more soon.
+             It answers ONLY "will CTA keep selling hard?" -- it is NOT an
+             entry signal. Over 2016-2026 the model sold another 0.5 within 10
+             sessions after almost none of these days (QQQ 0/209, SPY 1/155)
+             and another 0.25 after 21% / 18% (mostly the 2022 bear market).
+             But price fell 5% or more within 20 sessions after 44% (QQQ) /
+             31% (SPY) of them, MORE often than on an average day (24% / 15%).
+             2026-11 is the counterexample: QQQ fired on 11/4 and fell 6.5% the
+             next day, fired on 11/12-13 and fell 5.7% on 11/20, while the
+             model stayed between -0.17 and -0.24 -- the selling was not CTA.
+             Why -0.2 and not -0.5: -0.5 had 0% further 0.25 drops but fires
+             ~5 days a year (0 in 2026) and its price record is no better
+             (28-29% fell 5%+), so a stricter line only hides the note.
              Before 2026-12-02 this was "percentile <= 20". The model is long
              on ~77% of days, so a FLAT position (0.00) already ranked that
              low, with a whole unit left to sell: 22% of those days turned to
@@ -94,7 +102,7 @@ VIX, VIX3M = "^VIX", "^VIX3M"
 # The three states' lines (see the module docstring).
 LOADED_PCTL = 90.0            # cta-replicator rule 1
 LOADED_FLIP_PCT = 3.0         # % above the nearest 1/3/6-month flip level
-EXHAUSTED_POS = -0.5          # position at or below: <= half a unit left to sell
+EXHAUSTED_POS = -0.2          # position at or below = net short; see the docstring
 VOL_PEAK_SESSIONS = 63        # "recent peak" = highest EWMA vol in ~3 months
 VOL_DECLINE = 0.05            # off that peak by at least 5% of it
 VIX_INVERTED = 1.0            # VIX / VIX3M at or above this = inverted
@@ -294,7 +302,7 @@ def classify(m: dict, vix: dict | None) -> dict:
     if (low and m["vol_off_peak"] >= VOL_DECLINE
             and ratio is not None and ratio < VIX_INVERTED):
         return {"state": "exhausted",
-                "reason": f"仓位 {m['position']:+.2f}，离满空只剩 {m['position'] + 1:.2f}，"
+                "reason": f"仓位 {m['position']:+.2f}（已转空），"
                           f"波动率 {m['vol']:.0%} 比 "
                           f"{m['vol_peak_date'][5:].replace('-', '/')} 的峰值 "
                           f"{m['vol_peak']:.0%} 回落 {m['vol_off_peak']:.0%}，"
@@ -342,7 +350,7 @@ def compute(now: float | None = None,
 _TONE = {"selling": "red", "exhausted": "green"}     # loaded is a note, not an item
 _ACTION = {
     "selling": "市场恐慌中（VIX 倒挂且趋势已转）：不加仓，按止损执行",
-    "exhausted": "CTA 已接近满空、没多少可卖了；不代表价格跌完",
+    "exhausted": "CTA 短期不会再大量卖；这不是买点，卖盘可能来自别处（2026-11 两次触发后都又跌了 5% 以上）",
 }
 _LOADED_NOTE = "CTA 满仓、离翻转位近（提示，不是报警）：真破位时机械卖盘最大，现在对冲成本低"
 
