@@ -440,8 +440,8 @@ def test_cluster_uses_pooled_prices_and_cached_closes():
 def test_nothing_in_the_answer_is_a_dollar_amount_or_a_full_account_id():
     data = book(nav={"total": 87_654.32, "cash": 1_234.56},
                 options=[put("SOXL", "18DEC26", 80, -5, 5, 16)])
-    text = json.dumps(ra.evaluate({"U17456181": data}, {}, None), ensure_ascii=False)
-    assert "U17456181" not in text and "U174***81" in text
+    text = json.dumps(ra.evaluate({"U98765432": data}, {}, None), ensure_ascii=False)
+    assert "U98765432" not in text and "U987***32" in text
     assert "87654" not in text and "87,654" not in text and "1234" not in text and "$" not in text
 
 
