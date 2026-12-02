@@ -100,6 +100,53 @@
 （`uploads/.risk_settings.json`，gitignore，跟仓位区间同一个理由：手机和电脑看到同一套），**留空 = 用默认值**，
 所以以后改了默认值，没动过的线会跟着变。账号也只存在这个文件里，不进仓库。
 
+**给通知用的同一份结论**：`GET /api/risk/alerts`。面板的规则是在浏览器里算的，页面不开就没有结论；
+要让手机在「某张 put 刚到止损线」「断路器刚跳」的时候响，得有个不靠页面的地方算出同样的东西。
+`parser/risk_alerts.py` 是 `risk.js` 的逐函数移植，不加规则也不加线，读同一批报表和同一份设置。
+
+它返回每个账户的红黄绿、面板折叠时那一行摘要、以及把结论拆开的条目清单。每条带一个 key
+（`put:red:SOXL:18DEC26:80`、`breaker:2`、`line:single:SOXL`）：key 只含规则和仓位，不含每天在变的数字，
+所以通知的一方拿前后两份的 key 一比就知道哪些是今天新出现的、哪些是一直挂着的。put 从预警升到止损、
+断路器从一级升到二级算新事件。账号按页面的方式打码，返回里没有净值和美元仓位。
+
+没移植的：合并列（每条线都按账户判，合并比值不可能在所有账户都没超的时候超线）、止盈提醒和目标价
+（那是该收的提醒，不是报警）。
+
+**市场段（`market`）**：同一个接口还带一段不分账户的市场状态，来自 `parser/cta_state.py`。
+它把 [cta-replicator](https://github.com/chrisudf/cta-replicator) 的趋势跟踪复制模型（QQQ 代 NQ、SPY 代 ES）
+加上 VIX/VIX3M 期限结构，把每个指数归到三种状态之一：
+
+| 状态 | 条件 | 色 |
+|---|---|---|
+| `selling` 正在卖 | VIX/VIX3M ≥ 1（倒挂），且 1/3/6 个月信号至少一个已翻空 | 红 |
+| `loaded` 满仓 | 敞口在自身 10 年第 90 分位以上，且离最近的 1/3/6 个月翻转位不到 3% | 只写 note，不报条目 |
+| `exhausted` 卖得差不多了 | 仓位在第 20 分位以下，EWMA 波动率比近 63 日峰值回落 ≥ 5%，VIX 未倒挂 | 绿 |
+
+其余是 `neutral`，不报。分位排的是**没截断的敞口**（信号 × 杠杆，最多 ±2），不是截到 ±1 的仓位：
+仓位过去 10 年有 28%（QQQ）/ 50%（SPY）的日子顶在 +1，按 mid-rank 最高只有 86 / 75 分位，满仓永远触发不了。
+满仓只作提示：2016–2026 回测里满仓日之后 20 天跌 ≥5% 的概率反而低于平时（QQQ 5% 对 24%，SPY 8% 对 15%），
+所以它进 `notes`，不进 `items`，也就不会单独触发邮件。VIX 取不到时，需要 VIX 的两个状态记为 `unknown` 并写进 notes，不当作没事。
+条目 key 是 `cta:<状态>:<代码>`，跟账户条目一样只含规则和代码。这些线是 `cta_state.py` 自己的，
+`risk.js` 里没有对应，所以不在对拍测试里。
+
+取数要连 Yahoo（只发 QQQ、SPY、^VIX、^VIX3M 四个代码，不带任何账户信息），所以结果缓存在
+`uploads/.market_cache.json`，最多每 3 小时刷新一次：`AUTO_SYNC` 打开时调度线程会顺手刷新，
+`GET /api/market/cta` 被调用时也会刷新。`/api/risk/alerts` 只读缓存，仍然不联网；缓存里的收盘日超过 5 天就只写 note、不报条目。
+刷新失败时保留上一次的数据，15 分钟内不重试。页面上还没有显示这一段。
+
+**发邮件的一方**：`parser/notify.py`。调度线程每 10 分钟算一次上面的结论，跟上次看到的 key 比较，
+有新 key 就通过 Resend 发一封邮件，列出新出现的、一直在线的和自上一封以来已解除的条目。数字在变但 key 不变
+（比如 put 平仓倍数从 3.1 涨到 3.4）不发；预警升到止损、断路器升档、解除后又出现，都算新事件。
+只有解除不单独发，留到下一封里列出。第一次运行会把当前在线的条目作为基线发一封。结论算不出来时发一封，
+恢复后再发一封，中间不重复。发送失败时不更新状态，下一轮重试。
+
+在 `scripts/sync.env` 里设 `NOTIFY_RESEND_API_KEY` 和 `NOTIFY_EMAIL_TO` 才会开启（见 `sync.env.example`），
+并且要求 `AUTO_SYNC` 是开着的。看过的 key 记在 `uploads/.notify_state.json`。
+
+**改 `risk.js` 的规则或默认线，要同步改 `parser/risk_alerts.py`**，反过来也一样。
+`tests/test_risk_alerts.py` 把两边按在一起：同一批随机账户分别让 node 跑 `risk.js`、Python 跑移植版，
+逐字段比结论。没装 node 时这条会跳过。
+
 ### 关于「13F 对照」的口径
 
 数据是 [Dataroma](https://www.dataroma.com/m/managers.php) 整理的 **Form 13F-HR**，
@@ -460,6 +507,12 @@ Python，那边没装依赖：
 `tests/test_app_features.py` 覆盖快照留存、自动同步的调度判定，以及超时后保留
 reference code 接着取 —— 全部用假的 IBKR 应答，不连网。
 `tests/test_risk_gate.py` 覆盖风险闸门设置的校验 / 读写。
+`tests/test_risk_alerts.py` 覆盖 `/api/risk/alerts`：最要紧的一条是拿 node 跑 `risk.js`、和 Python 移植版在
+400 组随机账户上逐字段比结论（需要 node，没有就跳过）；其余是压线、断路器、账户类型这些边界。
+`tests/test_cta_state.py` 覆盖市场段：EWMA / 仓位 / 分位 / 翻转位的算术、三种状态的边界、VIX 缺失、
+数据过期不报、刷新的 TTL 和失败退避，以及 alerts 只读缓存不取数 —— 全部用假的 fetch。
+`tests/test_notify.py` 覆盖提醒邮件：基线、数字变动不发、升级算新事件、解除留到下一封、算不出来只发一次、
+发送失败保留状态，以及 Resend 请求的格式 —— 发送器是假的，不连网。
 `tests/test_quotes.py` 覆盖 Delta 面板的取价：日线按交易所时区定日期、只取报表当天或之前的收盘价、
 要取哪些代码、缓存 / 失败重试 —— 全部用假的 fetch，不连 Yahoo。
 
@@ -497,6 +550,9 @@ ibkr-portfolio/
 │   ├── quotes.py           # Delta 面板的正股收盘价：只有期权的标的从 Yahoo 取报表当天的
 │   ├── flex_fetch.py       # 刷新按钮走的 Flex API 拉取
 │   ├── returns.py          # IRR / 年化回报率计算
+│   ├── risk_alerts.py      # 风险闸门结论的服务器端移植（给通知用，与 risk.js 逐字段对齐）
+│   ├── cta_state.py        # CTA 复制模型 + VIX 期限结构 → 三种市场状态（alerts 的 market 段）
+│   ├── notify.py           # alerts 的消费方：有新 key 就经 Resend 发邮件
 │   └── targets.py          # 止盈目标价：对着快照判到价、减仓、作废
 ├── tests/test_parsers.py   # 解析器回归测试（pytest，CSV 夹具）
 ├── scripts/

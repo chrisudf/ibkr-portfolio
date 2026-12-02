@@ -27,6 +27,8 @@ from parser.flex_fetch import (FLEX_BUDGET_SEC, FLEX_CONFIG_NOTES,
                                parse_accounts_env, poll_statement)
 from parser.dataroma import fetch_all as fetch_all_13f
 from parser.quotes import needed_closes, refresh_after, resolve_closes
+from parser import cta_state, notify
+from parser.risk_alerts import evaluate as evaluate_risk_alerts
 from parser.ibkr_flex_csv import describe_sections
 from parser.snapshots import MAX_KEEP, load_snapshots, record_snapshot
 from parser.targets import evaluate_targets
@@ -623,6 +625,146 @@ def _read_risk_settings() -> dict:
         app.logger.warning("risk settings file is invalid; ignoring it")
         return _blank_risk_settings()
     return {"version": 1, **norm, "updated_at": stored.get("updated_at") or ""}
+
+
+# --- The verdict, for something that is not the page -----------------------
+#
+# The risk panel judges every line in the browser, so its answer exists only
+# while the page is open. This endpoint computes the same verdict on the
+# server (parser/risk_alerts.py, a port of static/js/risk.js held to it by a
+# parity test) for a consumer that wants to notify: it diffs the item keys
+# between two statements to tell a new alarm from a standing one.
+#
+# Read-only and stateless: nothing is stored, nothing is fetched (prices come
+# from the statements and the quotes cache file as it stands). Account ids are
+# masked, and no NAV or dollar position size is in the answer.
+
+def _risk_alerts_payload() -> tuple[dict, int]:
+    """The endpoint's answer, for the route and for the mail notifier."""
+    # The market block comes from the cached read only (see _refresh_market):
+    # this stays network-free, and a stale read says so instead of raising
+    # old states as new.
+    market = cta_state.market_section(_read_market_cache(),
+                                      datetime.now(timezone.utc).date())
+    accounts = _load_all_accounts(with_snapshots=False)
+    if not accounts:
+        return {"empty": True, "as_of": "", "accounts": [], "notes": [],
+                "market": market}, 200
+    try:
+        out = evaluate_risk_alerts(accounts, _read_risk_settings(),
+                                   _read_position_settings(), _read_quotes_cache())
+    except Exception:  # noqa: BLE001 - a statement shape this port has not met
+        # A consumer must be able to tell "could not judge" from "nothing is
+        # over a line"; an empty list here would read as all clear.
+        app.logger.exception("[risk-alerts] evaluation failed")
+        return {"error": "风险结论计算失败，看服务日志"}, 500
+    out["market"] = market
+    out["generated_at"] = datetime.now(timezone.utc).isoformat()
+    return out, 200
+
+
+@app.get("/api/risk/alerts")
+def risk_alerts():
+    payload, status = _risk_alerts_payload()
+    return jsonify(payload), status
+
+
+# --- Mail when something new is over a line ---------------------------------
+#
+# The consumer of the verdict above (parser/notify.py has the rules): every
+# NOTIFY_EVERY_SEC the scheduler loop computes the verdict, compares its keys
+# with the last ones seen, and mails through Resend when a new one appears.
+# Off unless NOTIFY_RESEND_API_KEY and NOTIFY_EMAIL_TO are set; it rides the
+# AUTO_SYNC scheduler thread, so it also needs AUTO_SYNC daily/weekly.
+
+NOTIFY_STATE_FILE = UPLOAD_DIR / ".notify_state.json"
+NOTIFY_EVERY_SEC = 10 * 60
+NOTIFY_RESEND_API_KEY = os.environ.get("NOTIFY_RESEND_API_KEY", "").strip()
+NOTIFY_EMAIL_FROM = os.environ.get("NOTIFY_EMAIL_FROM", "onboarding@resend.dev").strip()
+NOTIFY_EMAIL_TO = os.environ.get("NOTIFY_EMAIL_TO", "").strip()
+_notify_last = 0.0
+
+
+def _notify_tick(now: float | None = None) -> str:
+    """One look. Returns "" (off / not due), "quiet", "sent" or "failed"."""
+    global _notify_last
+    if not (NOTIFY_RESEND_API_KEY and NOTIFY_EMAIL_TO):
+        return ""
+    now = time.time() if now is None else now
+    if now - _notify_last < NOTIFY_EVERY_SEC:
+        return ""
+    _notify_last = now
+    try:
+        with NOTIFY_STATE_FILE.open(encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        state = None
+    payload, status = _risk_alerts_payload()
+    mail, new_state = (notify.plan(state, None, payload.get("error", "HTTP 500"))
+                       if status != 200 else notify.plan(state, payload))
+    if mail:
+        try:
+            notify.send_resend(NOTIFY_RESEND_API_KEY, NOTIFY_EMAIL_FROM, NOTIFY_EMAIL_TO,
+                               mail["subject"], mail["text"])
+        except notify.NotifyError as exc:
+            # State is not advanced: the same mail is tried on the next look.
+            app.logger.warning("[notify] send failed: %s", exc)
+            return "failed"
+        app.logger.info("[notify] sent: %s", mail["subject"])
+    if new_state != state:
+        _atomic_write_json(NOTIFY_STATE_FILE, new_state)
+    return "sent" if mail else "quiet"
+
+
+# --- Where the trend followers stand (CTA replica + VIX term structure) -----
+#
+# Market-wide, not per account, and not a port of anything in risk.js: the
+# states and their lines live in parser/cta_state.py. Reading them takes four
+# Yahoo series (QQQ, SPY, ^VIX, ^VIX3M — no account data leaves), so the read
+# is cached and refreshed at most every MARKET_TTL_SEC: by the scheduler loop
+# when AUTO_SYNC is on (so an unattended droplet stays current), and by
+# GET /api/market/cta when someone asks. /api/risk/alerts only reads the file.
+
+MARKET_CACHE = UPLOAD_DIR / ".market_cache.json"
+MARKET_TTL_SEC = 3 * 3600
+_market_lock = Lock()
+
+
+def _read_market_cache() -> dict | None:
+    try:
+        with MARKET_CACHE.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def _refresh_market(force: bool = False) -> dict | None:
+    """Refetch when the cache is past its TTL. A failure keeps the last good
+    read and stamps `tried_at`, so a Yahoo outage is not asked every minute."""
+    with _market_lock:
+        cached = _read_market_cache()
+        now = time.time()
+        if not force and not cta_state.needs_refresh(cached, now, MARKET_TTL_SEC):
+            return cached
+        try:
+            fresh = cta_state.compute(now)
+        except Exception as exc:  # noqa: BLE001 - keep the last good read
+            app.logger.warning("[market] refresh failed: %s", exc)
+            fresh = {**(cached or {}), "tried_at": now, "last_error": str(exc)}
+        try:
+            _atomic_write_json(MARKET_CACHE, fresh)
+        except OSError:
+            app.logger.exception("[market] cache write failed")
+        return cta_state.snapshot_for(fresh)
+
+
+@app.get("/api/market/cta")
+def market_cta():
+    market = _refresh_market()
+    section = cta_state.market_section(market, datetime.now(timezone.utc).date())
+    return jsonify({"source": "Yahoo Finance", **section,
+                    "fetched_at": (market or {}).get("fetched_at")})
 
 
 @app.get("/api/settings/risk")
@@ -1693,6 +1835,14 @@ def _auto_sync_loop() -> None:
             _auto_sync_tick(datetime.now(timezone.utc))
         except Exception:
             app.logger.exception("[auto-sync] loop error")
+        try:
+            _refresh_market()          # a no-op until the cache is past its TTL
+        except Exception:
+            app.logger.exception("[market] loop error")
+        try:
+            _notify_tick()             # a no-op unless configured and due
+        except Exception:
+            app.logger.exception("[notify] loop error")
 
 
 if AUTO_SYNC in ("daily", "weekly"):
