@@ -18,12 +18,22 @@ Each index is put in one of three states:
              15%) -- a calm, steady uptrend. So it is a note, never an item.
   selling    (red)   VIX is above VIX3M (inverted term structure) and the
              trend has already turned on at least one of the 1/3/6-month
-             signals: trend followers and vol-target funds are selling now.
-             Puts are expensive by then — no new risk, run the stops.
-  exhausted  (green) the model is in the bottom EXHAUSTED_PCTL of its own
-             history, realized vol has come off its recent peak by at least
-             VOL_DECLINE, and VIX is not inverted. Most of the mechanical
-             selling is done; the next mechanical flow is more likely a buy.
+             signals. The key says "selling" but it measures MARKET PANIC,
+             not the model's own flow: QQQ 2026-11-17..27 was "selling" while
+             the model moved only -0.23 -> -0.24. Puts are expensive by then —
+             no new risk, run the stops.
+  exhausted  (green) the model's position is at or below EXHAUSTED_POS (at most
+             half a unit left before max short), realized vol has come off its
+             recent peak by at least VOL_DECLINE, and VIX is not inverted: CTA
+             has little left to sell. Over 2016-2026 the position fell another
+             0.25 within 10 sessions on 0% of such days. It is about CTA flow,
+             not price: the 20 sessions after still fell 5% or more on 28-29%
+             of them (vs 24% / 15% on an average day).
+             Before 2026-12-02 this was "percentile <= 20". The model is long
+             on ~77% of days, so a FLAT position (0.00) already ranked that
+             low, with a whole unit left to sell: 22% of those days turned to
+             selling within 10 sessions (2026: SPY 3/11 at 0.00 -> -0.57 by
+             3/25).
 
 Only selling and exhausted become alert items; anything else raises nothing. These thresholds are this
 module's own (risk.js has no market rules), chosen to match the rules the
@@ -84,7 +94,7 @@ VIX, VIX3M = "^VIX", "^VIX3M"
 # The three states' lines (see the module docstring).
 LOADED_PCTL = 90.0            # cta-replicator rule 1
 LOADED_FLIP_PCT = 3.0         # % above the nearest 1/3/6-month flip level
-EXHAUSTED_PCTL = 20.0         # cta-replicator rule 2
+EXHAUSTED_POS = -0.5          # position at or below: <= half a unit left to sell
 VOL_PEAK_SESSIONS = 63        # "recent peak" = highest EWMA vol in ~3 months
 VOL_DECLINE = 0.05            # off that peak by at least 5% of it
 VIX_INVERTED = 1.0            # VIX / VIX3M at or above this = inverted
@@ -270,7 +280,7 @@ def classify(m: dict, vix: dict | None) -> dict:
 
     if ratio is not None and ratio >= VIX_INVERTED and shorts:
         return {"state": "selling",
-                "reason": f"VIX/VIX3M {ratio:.2f} 倒挂，"
+                "reason": f"VIX/VIX3M {ratio:.2f} 倒挂且"
                           f"{'、'.join(LOOKBACK_ZH[n] for n in shorts)}信号已翻空"}
     if pct is not None and pct >= LOADED_PCTL and nearest and nearest[1] < LOADED_FLIP_PCT:
         n, d = nearest
@@ -280,14 +290,16 @@ def classify(m: dict, vix: dict | None) -> dict:
                           f"{flips[n]['level']:.2f} 只有 {d:.1f}%"
                           + (f"；VIX {vix['vix']:.1f}，对冲便宜" if cheap else "")
                           + "；历史上之后 20 天跌 ≥5% 的概率低于平时，只作提示"}
-    if (pct is not None and pct <= EXHAUSTED_PCTL and m["vol_off_peak"] >= VOL_DECLINE
+    low = m["position"] <= EXHAUSTED_POS
+    if (low and m["vol_off_peak"] >= VOL_DECLINE
             and ratio is not None and ratio < VIX_INVERTED):
         return {"state": "exhausted",
-                "reason": f"敞口第 {pct:.0f} 分位，波动率 {m['vol']:.0%} 比 "
+                "reason": f"仓位 {m['position']:+.2f}，离满空只剩 {m['position'] + 1:.2f}，"
+                          f"波动率 {m['vol']:.0%} 比 "
                           f"{m['vol_peak_date'][5:].replace('-', '/')} 的峰值 "
                           f"{m['vol_peak']:.0%} 回落 {m['vol_off_peak']:.0%}，"
                           f"VIX/VIX3M {ratio:.2f} 未倒挂"}
-    undecided = ratio is None and (shorts or (pct is not None and pct <= EXHAUSTED_PCTL))
+    undecided = ratio is None and (shorts or low)
     return {"state": "unknown" if undecided else "neutral",
             "reason": "VIX 没取到，倒挂和回落判断不了" if undecided else ""}
 
@@ -329,8 +341,8 @@ def compute(now: float | None = None,
 
 _TONE = {"selling": "red", "exhausted": "green"}     # loaded is a note, not an item
 _ACTION = {
-    "selling": "CTA/波动率目标基金正在卖：不加仓，按止损执行",
-    "exhausted": "CTA 卖盘基本卖完：下一笔机械流量更可能是买入",
+    "selling": "市场恐慌中（VIX 倒挂且趋势已转）：不加仓，按止损执行",
+    "exhausted": "CTA 已接近满空、没多少可卖了；不代表价格跌完",
 }
 _LOADED_NOTE = "CTA 满仓、离翻转位近（提示，不是报警）：真破位时机械卖盘最大，现在对冲成本低"
 
