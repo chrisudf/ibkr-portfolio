@@ -426,9 +426,14 @@ def test_cluster_uses_pooled_prices_and_cached_closes():
             "quantity": 5, "multiplier": 100, "value": 50_000, "cost_basis": 40_000}
     acct = {A: book(options=[leap])}
     assert ra.evaluate(acct, {}, None)["accounts"][0]["items"] == []     # no spot: strike stands in, 0.5x
-    cached = {"closes": {"2026-10-30": {"NVDA": {"close": 204.64}}}}
+    cached = {"closes": {"2026-10-10": {"NVDA": {"close": 204.64}}}}
     hit = ra.evaluate(acct, {}, None, cached)["accounts"][0]["items"]
     assert hit == [{"key": "line:cluster", "tone": "red", "text": "AI 硬件簇 1.02x 净值（线 1.00x）"}]
+    # A close the cache kept for another statement date is not this book's
+    # price: the page only ever holds the loaded statements' (date, name) pairs.
+    stale = {"closes": {"2026-10-10": {}, "2026-10-30": {"NVDA": {"close": 204.64}}}}
+    assert ra.evaluate(acct, {}, None, stale)["accounts"][0]["items"] == []
+    assert ra.pick_closes(stale, acct) == {"closes": {}}
     # A stock mark in the other account prices this account's LEAP.
     other = book(stocks=[{"symbol": "NVDA", "quantity": 1, "close_price": 210.0, "value": 210.0,
                           "cost_basis": 200.0}])

@@ -51,6 +51,8 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from .quotes import needed_closes
+
 # Must equal risk.js RISK_DEFAULTS (the parity test compares them).
 RISK_DEFAULTS: dict[str, float] = {
     "put_nav_max": 1.0,
@@ -206,6 +208,31 @@ def build_price_book(accounts: dict[str, dict], quotes_cache: dict | None) -> di
     for sym, close in extra.items():
         px.setdefault(sym, close)
     return px
+
+
+def pick_closes(quotes_cache: dict | None, accounts: dict[str, dict]) -> dict:
+    """The cache cut down to what the page would hold (delta.js deltaPickCloses):
+    only the (statement date, name) pairs the loaded statements need.
+
+    The cache file keeps closes for every date it has ever fetched. Read whole,
+    a name held only through options could be priced with another statement
+    date's close than the option marks beside it — after a refresh, or once an
+    account is gone. The page never sees those; neither does this.
+    """
+    closes = (quotes_cache or {}).get("closes")
+    if not isinstance(closes, dict):
+        return {"closes": {}}
+    _, need = needed_closes(accounts)
+    out: dict[str, dict] = {}
+    for day, syms in need.items():
+        row = closes.get(day)
+        if not isinstance(row, dict):
+            continue
+        for sym in syms:
+            c = row.get(sym)
+            if isinstance(c, dict) and _num(c.get("close")) > 0:
+                out.setdefault(day, {})[sym] = c
+    return {"closes": out}
 
 
 # --- risk.js -----------------------------------------------------------------
@@ -552,7 +579,7 @@ def evaluate(accounts: dict[str, dict], risk_settings: dict | None,
              position_settings: dict | None, quotes_cache: dict | None = None) -> dict:
     """The verdict for every saved account. See the module docstring."""
     cfg = risk_config(risk_settings, position_settings)
-    price_book = build_price_book(accounts, quotes_cache)
+    price_book = build_price_book(accounts, pick_closes(quotes_cache, accounts))
     out_accounts = []
     for acct_id in sorted(accounts):
         col = account_column(acct_id, accounts[acct_id], cfg, price_book)
