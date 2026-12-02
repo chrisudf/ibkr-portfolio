@@ -63,7 +63,8 @@ The percentile ranks the EXPOSURE, not the clipped position: the position
 sits at its +1 cap on ~28% (QQQ) / ~50% (SPY) of the last 10 years, so a
 mid-rank of the clipped value tops out near 86 / 75 and "loaded" (>= 90) could
 never fire. The unclipped exposure separates "just full" from "2x over".
-Below the cap the two are the same number, so the exhausted end is unchanged.
+Only loaded uses the percentile; exhausted reads the absolute position
+(<= EXHAUSTED_POS), so ranks spread out below -1 do not touch it.
 
 All of it on dividend-adjusted daily closes (cta-replicator uses yfinance auto_adjust),
 QQQ standing in for NQ and SPY for ES. The percentile is a mid-rank over the
