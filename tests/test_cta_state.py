@@ -288,3 +288,28 @@ def test_market_endpoint_refreshes_once_and_keeps_last_good_on_failure(client, m
     out = c.get("/api/market/cta").get_json()
     assert out["state"]["QQQ"]["state"] == "exhausted"
     assert any("429" in n for n in out["notes"])
+
+
+# --- Shared golden answers (cta-replicator is the reference) ----------------
+
+GOLDEN = json.loads((Path(__file__).parent / "fixtures" / "cta_golden.json")
+                    .read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("want", GOLDEN["checks"], ids=lambda w: w["date"])
+def test_matches_cta_replicator_golden(want):
+    """tests/fixtures/cta_golden.json comes from cta-replicator's
+    tools/make_cta_golden.py and is the same file in watchlist-scanner. A
+    failure here means this copy of the model drifted from the other two. To
+    change the model on purpose, regenerate it there and copy the file over."""
+    rows = list(zip(GOLDEN["dates"], GOLDEN["closes"]))
+    m = cs.index_model(rows[:want["n"]])
+    assert cs.classify(m, want["vix"])["state"] == want["state"]
+    # index_model rounds to 4 / 1 decimals; tolerances follow that rounding
+    for k, tol in (("position", 6e-5), ("exposure", 6e-5),
+                   ("percentile", 0.06), ("vol_off_peak", 6e-5)):
+        assert m[k] == pytest.approx(want[k], abs=tol), k
+    for n, f in want["flips"].items():
+        assert m["flips"][n]["level"] == pytest.approx(f["level"], abs=0.006)
+        assert m["flips"][n]["distance_pct"] == pytest.approx(f["distance_pct"], abs=0.006)
+        assert m["flips"][n]["signal"] == f["signal"]
