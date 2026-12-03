@@ -133,9 +133,9 @@ def test_flip_levels_sign_convention():
 
 # --- The three states -------------------------------------------------------
 
-def _model(pct, flips, off_peak=0.0, vol=0.2):
+def _model(pct, flips, off_peak=0.0, vol=0.2, pos=0.0):
     names = list(cs.LOOKBACKS)
-    return {"percentile": pct, "vol": vol, "vol_peak": vol / (1 - off_peak) if off_peak < 1 else vol,
+    return {"percentile": pct, "position": pos, "vol": vol, "vol_peak": vol / (1 - off_peak) if off_peak < 1 else vol,
             "vol_peak_date": "2026-11-23", "vol_off_peak": off_peak,
             "flips": {n: {"level": 100.0, "distance_pct": d, "signal": 1.0 if d > 0 else -1.0}
                       for n, d in zip(names, flips)}}
@@ -165,15 +165,22 @@ def test_loaded_is_high_percentile_close_above_a_flip():
     assert "对冲便宜" in cheap["reason"]
 
 
-def test_exhausted_needs_low_percentile_vol_off_peak_and_no_inversion():
-    assert cs.classify(_model(12, [-8, -8, -11, 7], 0.07), VIX_OK)["state"] == "exhausted"
-    assert cs.classify(_model(12, [-8, -8, -11, 7], 0.04), VIX_OK)["state"] == "neutral"
-    assert cs.classify(_model(21, [-8, -8, -11, 7], 0.07), VIX_OK)["state"] == "neutral"
-    assert cs.classify(_model(12, [-8, -8, -11, 7], 0.07), VIX_INV)["state"] == "selling"
+def test_exhausted_needs_a_short_position_vol_off_peak_and_no_inversion():
+    ex = cs.classify(_model(12, [-8, -8, -11, 7], 0.07, pos=-0.2), VIX_OK)
+    assert ex["state"] == "exhausted" and "仓位 -0.20（已转空）" in ex["reason"]
+    assert cs.classify(_model(12, [-8, -8, -11, 7], 0.04, pos=-0.6), VIX_OK)["state"] == "neutral"
+    assert cs.classify(_model(12, [-8, -8, -11, 7], 0.07, pos=-0.6), VIX_INV)["state"] == "selling"
+
+
+def test_flat_position_at_a_low_percentile_is_not_exhausted():
+    # 2026-03-11 SPY: position 0.00 ranked low (the model is long ~77% of days)
+    # yet sold down to -0.57 by 3/25. A low rank is "not long", not "sold out".
+    assert cs.classify(_model(5, [-8, -8, -11, 7], 0.07, pos=0.0), VIX_OK)["state"] == "neutral"
+    assert cs.classify(_model(5, [-8, -8, -11, 7], 0.07, pos=-0.19), VIX_OK)["state"] == "neutral"
 
 
 def test_missing_vix_is_unknown_not_all_clear():
-    out = cs.classify(_model(12, [-8, -8, -11, 7], 0.07), None)
+    out = cs.classify(_model(12, [-8, -8, -11, 7], 0.07, pos=-0.6), None)
     assert out["state"] == "unknown" and "VIX" in out["reason"]
     # Loaded does not need the VIX.
     assert cs.classify(_model(95, [5, 2.5, 8, 20]), None)["state"] == "loaded"
@@ -281,3 +288,28 @@ def test_market_endpoint_refreshes_once_and_keeps_last_good_on_failure(client, m
     out = c.get("/api/market/cta").get_json()
     assert out["state"]["QQQ"]["state"] == "exhausted"
     assert any("429" in n for n in out["notes"])
+
+
+# --- Shared golden answers (cta-replicator is the reference) ----------------
+
+GOLDEN = json.loads((Path(__file__).parent / "fixtures" / "cta_golden.json")
+                    .read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("want", GOLDEN["checks"], ids=lambda w: w["date"])
+def test_matches_cta_replicator_golden(want):
+    """tests/fixtures/cta_golden.json comes from cta-replicator's
+    tools/make_cta_golden.py and is the same file in watchlist-scanner. A
+    failure here means this copy of the model drifted from the other two. To
+    change the model on purpose, regenerate it there and copy the file over."""
+    rows = list(zip(GOLDEN["dates"], GOLDEN["closes"]))
+    m = cs.index_model(rows[:want["n"]])
+    assert cs.classify(m, want["vix"])["state"] == want["state"]
+    # index_model rounds to 4 / 1 decimals; tolerances follow that rounding
+    for k, tol in (("position", 6e-5), ("exposure", 6e-5),
+                   ("percentile", 0.06), ("vol_off_peak", 6e-5)):
+        assert m[k] == pytest.approx(want[k], abs=tol), k
+    for n, f in want["flips"].items():
+        assert m["flips"][n]["level"] == pytest.approx(f["level"], abs=0.006)
+        assert m["flips"][n]["distance_pct"] == pytest.approx(f["distance_pct"], abs=0.006)
+        assert m["flips"][n]["signal"] == f["signal"]

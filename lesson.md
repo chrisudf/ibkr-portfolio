@@ -651,3 +651,21 @@ Account Information），是后来在风险闸门的「设置」里手工标的�
 三是**券商实时给的数，别在一天同步一次的面板里重建**。重建版只会更慢、更粗，还会和 App
 里的数打架。值得在这里做的是券商不给的东西：跨账户合并、按标的的 delta、跌幅情景。
 
+---
+
+## 跨仓库同步（CTA 模型）
+
+### 28. PR 合并后又往同一分支推，提交就悬空了
+
+**现象**：#41 在 2026-12-02 05:56Z 合并。之后 CTA `exhausted` 的三个修复提交（cc4e760、c0e0c70、d95e2b4）
+又推到了 `feat/risk-alerts-endpoint` 上 —— 分支已合并，GitHub 不提示，也没有新 PR。main 上一直是旧规则
+"分位 ≤ 20"，而 cta-replicator / watchlist-scanner 已经是"仓位 ≤ −0.2"。PR 描述里"三仓库 230 天逐日重放
+完全一致"那次，用的是分支上的代码，不是 main。
+
+**原因**：同一套 CTA 模型有三份实现，一致性靠人工重放；重放对的是手边那份，不是各仓库部署的那份。
+
+**修法**：`tests/fixtures/cta_golden.json`（cta-replicator `tools/make_cta_golden.py` 生成，三个仓库同一份）+
+`test_matches_cta_replicator_golden`。放到当时的 main 上跑：13 个检查日失败，正好是漏掉的那三个提交。
+
+**教训**：两条。一是**多份实现的一致性要靠测试，不靠重放记录** —— 测试每次都对 main 跑。二是**合并后别再往
+同一分支推**，要改就开新分支、新 PR。
