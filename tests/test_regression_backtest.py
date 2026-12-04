@@ -198,6 +198,14 @@ def test_diff_markdown(base):
     assert "对应提交" not in rr.diff_markdown(base, new, sha="@evil")
 
 
+def test_cell_shows_changes_below_display_precision():
+    assert rr._cell(0.3612, 0.3612, rate=True) == "36.1%"
+    assert rr._cell(0.3612, 0.3615, rate=True) == "36.12% → 36.15% **←**"   # 不能是 36.1% → 36.1%
+    assert rr._cell(0.3612, 0.3712, rate=True) == "36.1% → 37.1% **←**"
+    assert rr._cell(5, 6) == "5 → 6 **←**"
+    assert rr._cell(None, 0.5, rate=True) == "— → 50.0% **←**"
+
+
 def test_baseline_is_valid(base):
     assert rr.validate_result(base) == []
 

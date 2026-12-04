@@ -113,12 +113,13 @@ def _is_int(x) -> bool:
 
 # ---------------------------------------------------------------- 渲染
 
-def fmt(v, pct=False, rate=False):
+def fmt(v, pct=False, rate=False, fine=False):
     if v is None:
         return "—"
     if isinstance(v, float):
         if rate:
-            return f"{v * 100:.1f}%"
+            # 基线里的比例保留 4 位小数 (_r4), fine 时 2 位百分数正好是全部精度
+            return f"{v * 100:.2f}%" if fine else f"{v * 100:.1f}%"
         return f"{v * 100:+.2f}%" if pct else f"{v:.4g}"
     return str(v)
 
@@ -128,8 +129,12 @@ _STATE_ZH = {"selling": "selling（恐慌）", "loaded": "loaded（满仓近翻�
 
 
 def _cell(a, b, **kw):
-    mark = " **←**" if a != b else ""
-    return f"{fmt(a, **kw)} → {fmt(b, **kw)}{mark}" if a != b else fmt(a, **kw)
+    if a == b:
+        return fmt(a, **kw)
+    fa, fb = fmt(a, **kw), fmt(b, **kw)
+    if fa == fb:            # 变化小于显示精度: 多给一位, 别显示成 "36.1% → 36.1%"
+        fa, fb = fmt(a, fine=True, **kw), fmt(b, fine=True, **kw)
+    return f"{fa} → {fb} **←**"
 
 
 def diff_markdown(base: dict, new: dict, max_events: int = 30, sha: str | None = None) -> str:
