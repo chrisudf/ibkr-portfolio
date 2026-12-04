@@ -18,6 +18,11 @@ permissions:
   actions: read          # 下载另一个 run 的 artifact
   pull-requests: write
 
+# 同一个 PR 的评论任务排队一个个来 (不取消: 每个都会先核对 head, 过时的自己跳过)
+concurrency:
+  group: backtest-comment-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   comment:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number
@@ -58,7 +63,11 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           STATUS: ${{ steps.render.outputs.status }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          # 贴之前再核对一次: 渲染期间 PR 又推了新提交, 就让新提交的那次 run 去贴
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          [ "$head" = "$RUN_SHA" ] || { echo "PR 已经到 $head, 这次 ($RUN_SHA) 不贴"; exit 0; }
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
                  --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- regression-backtest -->"))) | .id' | tail -n 1)
           if [ -n "$id" ]; then
