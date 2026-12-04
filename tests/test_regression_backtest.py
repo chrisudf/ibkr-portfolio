@@ -214,6 +214,10 @@ def test_baseline_is_valid(base):
     ("no_sha", lambda x: x["data"].pop("sha256_16")),
     ("index_shape", lambda x: x["indexes"]["QQQ"].__setitem__("doc", 3)),
     ("state_missing", lambda x: x["indexes"]["SPY"]["full"]["states"].pop("loaded")),
+    ("metric_missing", lambda x: x["indexes"]["QQQ"]["full"]["states"]["loaded"].pop("fall5_20")),
+    ("metric_type", lambda x: x["indexes"]["QQQ"]["doc"]["all"].__setitem__("fwd20_mean", "1")),
+    ("days_bool", lambda x: x["indexes"]["SPY"]["doc"]["states"]["selling"].__setitem__("days", True)),
+    ("entries_missing", lambda x: x["indexes"]["SPY"]["full"]["states"]["exhausted"].pop("entries")),
 ])
 def test_validation_rejects(base, name, mutate):
     x = json.loads(json.dumps(base))

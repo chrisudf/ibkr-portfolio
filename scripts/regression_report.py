@@ -86,7 +86,29 @@ def validate_result(res, raw_size: int | None = None) -> list[str]:
                     and all(isinstance(p["states"].get(st), dict) for st in STATES)):
                 errs.append(f"indexes.{sym}.{period} 形状不对")
                 return errs
+            # 渲染读的每个指标都必须在、类型对 —— 缺了会渲染成 "—", 评论看着完整其实不全
+            blocks = [("all", p["all"], False)] + [(st, p["states"][st], True) for st in STATES]
+            for name, blk, is_state in blocks:
+                for k in RATE_KEYS:
+                    if k not in blk or not (blk[k] is None or _is_num(blk[k])):
+                        errs.append(f"indexes.{sym}.{period}.{name}.{k} 缺失或类型不对")
+                for k in ("days",) + (("entries",) if is_state else ()):
+                    if not _is_int(blk.get(k)):
+                        errs.append(f"indexes.{sym}.{period}.{name}.{k} 缺失或不是整数")
+                if errs:
+                    return errs
     return errs
+
+
+RATE_KEYS = ("fall5_20", "fwd20_mean", "sell05_10", "sell025_10")
+
+
+def _is_num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _is_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
 # ---------------------------------------------------------------- 渲染
