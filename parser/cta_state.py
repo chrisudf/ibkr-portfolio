@@ -103,7 +103,7 @@ VIX, VIX3M = "^VIX", "^VIX3M"
 # The three states' lines (see the module docstring).
 LOADED_PCTL = 90.0            # cta-replicator rule 1
 LOADED_FLIP_PCT = 3.0         # % above the nearest 1/3/6-month flip level
-EXHAUSTED_POS = -0.2          # position at or below = net short; see the docstring
+EXHAUSTED_POS = -0.3          # position at or below = net short; see the docstring
 VOL_PEAK_SESSIONS = 63        # "recent peak" = highest EWMA vol in ~3 months
 VOL_DECLINE = 0.05            # off that peak by at least 5% of it
 VIX_INVERTED = 1.0            # VIX / VIX3M at or above this = inverted
