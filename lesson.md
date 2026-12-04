@@ -669,3 +669,6 @@ Account Information），是后来在风险闸门的「设置」里手工标的�
 
 **教训**：两条。一是**多份实现的一致性要靠测试，不靠重放记录** —— 测试每次都对 main 跑。二是**合并后别再往
 同一分支推**，要改就开新分支、新 PR。
+
+**已固化为**：`.github/workflows/tests.yml`（每个 PR、每次推 main 都跑 pytest + node 测试）；本机 Claude Code 的
+PreToolUse hook `~/.claude/hooks/block-push-merged-branch.js`（分支的 PR 已合并、又没有开着的 PR 时拦下 `git push`）。
