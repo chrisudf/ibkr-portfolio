@@ -28,7 +28,8 @@ Each index is put in one of three states:
              It answers ONLY "will CTA keep selling hard?" -- it is NOT an
              entry signal. Over 2016-2026 the model sold another 0.5 within 10
              sessions after almost none of these days (QQQ 0/209, SPY 1/155)
-             and another 0.25 after 21% / 18% (mostly the 2022 bear market).
+             and another 0.25 after 17% / 18% (mostly the 2022 bear market;
+             positions at 4 decimals, not 2 -- one flip moves ~0.245-0.25).
              But price fell 5% or more within 20 sessions after 44% (QQQ) /
              31% (SPY) of them, MORE often than on an average day (24% / 15%).
              2026-11 is the counterexample: QQQ fired on 11/4 and fell 6.5% the
