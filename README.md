@@ -524,6 +524,26 @@ reference code 接着取 —— 全部用假的 IBKR 应答，不连网。
 `tests/test_quotes.py` 覆盖 Delta 面板的取价：日线按交易所时区定日期、只取报表当天或之前的收盘价、
 要取哪些代码、缓存 / 失败重试 —— 全部用假的 fetch，不连 Yahoo。
 
+### 回测回归（CTA 三状态，2026-12-04）
+
+改 `parser/cta_state.py` 的模型或三状态的线之前，先看它会让 2008 年以来每天的状态怎么变：
+```powershell
+.\.venv\Scripts\python.exe scripts/regression_backtest.py           # 约 40 秒；和基线比，不一致退出码 1
+.\.venv\Scripts\python.exe scripts/regression_backtest.py --update  # 确认改动是有意的 → 覆盖基线，一起提交
+```
+- 数据冻结在 `tests/fixtures/backtest/closes.csv.gz`（QQQ / SPY 全部历史的除息前复权收盘、^VIX / ^VIX3M 原始收盘，
+  截至 2026-12-03，只有公开行情），由 `scripts/freeze_regression_data.py` 用线上同一个 `fetch_series` 生成。
+- 每天只给 `index_model` 截至当天的收盘，VIX 取当天及以前最后一个 VIX / VIX3M 都有的收盘，交给 `classify`。
+  统计：各状态天数 / 进入次数、之后 20 个交易日内跌 ≥5% 的比例、20 天收益均值、之后 10 天内模型再卖 ≥0.5 / ≥0.25
+  的比例；分 2008 年起和 2016 年起两段（上面市场段引用的数字用的是 2016 年起）。
+- CI（`.github/workflows/tests.yml` 的 backtest job，只读权限）把"main 的基线 vs 本 PR"写进 step summary；
+  `.github/workflows/backtest-comment.yml`（workflow_run，只跑 main 上的代码）用 `scripts/regression_report.py`
+  按白名单校验结果 JSON，再拿 main 的基线渲染、贴进 PR 评论。**判红只有两种**：硬规则不过（NaN、某个状态 2008 年
+  以来一天都没有、出现 unknown、neutral 不到一半），或结果和 PR 里提交的基线不一致 —— 后者是让变化显式进 diff，
+  指标好坏由人判断。改了线记得同步市场段里引用的数字。
+- `tests/test_regression_backtest.py`：把某天之后的收盘或 VIX 改成乱数，那天及以前的状态和仓位必须不变；
+  故意让重放多看一天、或 VIX 取到明天时它会红（2026-12-04 验过）。另有指标口径、硬规则、评论校验的用例。
+
 前端逻辑（周复盘、刷新轮询、告警条、净值曲线、风险闸门、核心持仓表排序、Delta 敞口）的测试用 Node 自带的测试器，
 不用装任何依赖：
 ```bash

@@ -1,5 +1,8 @@
 # 每个 PR、每次推到 main 都跑全部测试。
 # 测试必须对 main 跑，不能只在分支上跑 —— 见 lesson.md #28。
+# backtest job: 冻结数据逐日重放 CTA 三状态 (scripts/regression_backtest.py)。和 main 的基线对比写进
+# step summary, 结果 JSON 上传成 artifact (评论由 backtest-comment.yml 在 workflow_run 里校验、渲染、
+# 贴出, 那边不执行 PR 代码); 结果和本 PR 提交的基线不一致就判红。
 name: tests
 
 on:
@@ -48,3 +51,36 @@ jobs:
         with:
           node-version: "22"
       - run: node --test tests/*.mjs
+
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 只读: 这个 job 跑的是 PR 里的代码, 不能拿到写权限 (评论在 backtest-comment.yml 里贴)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # 要读 base 分支上的基线
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # 只用标准库 + app 自己的 parser, 不用装依赖
+      - name: 重放（硬规则不过直接红：NaN、某状态触发不了、VIX 对齐坏了、状态泛滥）
+        run: python scripts/regression_backtest.py --out "$RUNNER_TEMP/new.json"
+      - name: 和 base 分支的基线对比
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git show "origin/$BASE_REF:tests/fixtures/backtest/baseline.json" > "$RUNNER_TEMP/base.json" 2>/dev/null || cp tests/fixtures/backtest/baseline.json "$RUNNER_TEMP/base.json"
+          python scripts/regression_report.py --render "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/new.json" --out "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: 上传结果 JSON (backtest-comment.yml 校验后用 main 的基线渲染评论)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-result
+          path: ${{ runner.temp }}/new.json
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: 结果必须等于提交的基线（有意改动就跑 --update 并提交）
+        run: python scripts/regression_backtest.py --check "$RUNNER_TEMP/new.json"

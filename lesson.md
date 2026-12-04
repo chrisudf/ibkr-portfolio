@@ -672,3 +672,28 @@ Account Information），是后来在风险闸门的「设置」里手工标的�
 
 **已固化为**：`.github/workflows/tests.yml`（每个 PR、每次推 main 都跑 pytest + node 测试）；本机 Claude Code 的
 PreToolUse hook `~/.claude/hooks/block-push-merged-branch.js`（分支的 PR 已合并、又没有开着的 PR 时拦下 `git push`）。
+
+---
+
+## CI（回测回归，2026-12-04）
+
+### 29. 跑 PR 代码的 job 不能拿写权限，评论文字也不能由 PR 提供
+
+**现象**：watchlist-scanner#58 第一版把回测对比贴 PR 评论的步骤放在 `pull_request` 触发的 job 里，给了
+`pull-requests: write`。Copilot 指出：这个 job 执行的是 PR 里的代码，PR 改一行 workflow 或脚本就能拿这个
+token 改评论、动 PR 元数据。改成 `workflow_run` 后又被指出第二层：贴的是 PR 产出的 markdown 原文，PR 照样能
+让机器人说任何话（@ 人、贴链接）。本仓库 #45 照搬时又补了第三层：两次 run 交错时旧结果可能覆盖新结果。
+
+**原因**：把"谁来算"和"谁来说"放在了同一个信任域里。算结果必须跑 PR 的代码，贴评论需要写权限，两件事只能
+分开。
+
+**修法**：`tests.yml` 的 backtest job 只读，只上传机器可读的 `new.json`；`backtest-comment.yml` 用
+`workflow_run` 触发（永远跑默认分支上的文件），checkout 默认分支，用 main 的 `scripts/regression_report.py`
+按白名单校验 JSON（键和字符串只许字母数字和少数符号、指标字段必须齐全、数字有限、大小有上限），再拿 main
+的基线渲染评论。同一 PR 的评论任务排队，渲染前和贴之前各核对一次 PR head。
+
+**教训**：GitHub Actions 里**执行不可信代码的 job 只读；有写权限的 job 不执行、也不原样转述不可信内容**，只吃
+校验过的数据。另：`workflow_run` 的 run 挂在默认分支名下，按 PR 分支筛找不到它。
+
+**已固化为**：`tests/test_regression_backtest.py` 的校验用例（拒 @、链接、HTML、NaN、缺字段、错形状）；
+`backtest-comment.yml` 头部注释写明信任边界。
