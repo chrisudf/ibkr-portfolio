@@ -136,6 +136,18 @@ def test_hard_rules_catch_breakage(base):
     assert "VIX 对齐坏了" in " ".join(rb.hard_violations(unk))
 
 
+def test_hard_rules_require_exactly_both_indexes(base, data):
+    one = json.loads(json.dumps(base))
+    one["indexes"].pop("SPY")
+    assert "缺了或多了指数" in " ".join(rb.hard_violations(one))
+    extra = json.loads(json.dumps(base))
+    extra["indexes"]["DIA"] = extra["indexes"]["QQQ"]
+    assert "缺了或多了指数" in " ".join(rb.hard_violations(extra))
+    # 冻结数据里少了 SPY: run 出来的结果过不了硬规则, --update 也就写不进基线
+    no_spy = {k: [r for r in v if r[0] <= "2008-02-29"] for k, v in data.items() if k != "SPY"}
+    assert "缺了或多了指数" in " ".join(rb.hard_violations(rb.run(no_spy, workers=1)))
+
+
 def test_custom_data_does_not_claim_frozen_fingerprint(data):
     small = {k: [r for r in v if r[0] <= "2008-02-29"] for k, v in data.items()}
     res = rb.run(small, workers=1)

@@ -204,6 +204,10 @@ def hard_violations(res: dict) -> list[str]:
             for i, v in enumerate(x):
                 walk(v, f"{path}[{i}]")
     walk(res, "result")
+    got = set(res["indexes"])
+    if got != set(INDEXES):
+        bad.append(f"指数应正好是 {', '.join(INDEXES)}，实际 {', '.join(sorted(got)) or '无'} "
+                   "—— 冻结数据缺了或多了指数，基线会只覆盖一部分")
     for sym, s in res["indexes"].items():
         full = s["full"]
         st = full["states"]
