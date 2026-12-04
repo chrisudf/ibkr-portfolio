@@ -148,6 +148,22 @@ def test_hard_rules_require_exactly_both_indexes(base, data):
     assert "缺了或多了指数" in " ".join(rb.hard_violations(rb.run(no_spy, workers=1)))
 
 
+@pytest.mark.parametrize("drop", [(cs.VIX,), (cs.VIX3M,), ("QQQ", "SPY")])
+def test_incomplete_data_fails_clearly(data, drop):
+    part = {k: v for k, v in data.items() if k not in drop}
+    with pytest.raises(rb.DataError, match="冻结数据不全"):
+        rb.run(part, workers=1)
+
+
+def test_update_with_incomplete_data_writes_nothing(tmp_path):
+    target = tmp_path / "baseline.json"
+    with mock.patch.object(rb, "run", side_effect=rb.DataError("冻结数据不全：缺 ^VIX")), \
+            mock.patch.object(rb, "BASELINE", target), \
+            mock.patch.object(sys, "argv", ["regression_backtest.py", "--update"]):
+        assert rb.main() == 2
+    assert not target.exists()
+
+
 def test_custom_data_does_not_claim_frozen_fingerprint(data):
     small = {k: [r for r in v if r[0] <= "2008-02-29"] for k, v in data.items()}
     res = rb.run(small, workers=1)

@@ -171,6 +171,10 @@ def summarize(per: dict[str, list[dict]], fingerprint: str) -> dict:
     }
 
 
+class DataError(ValueError):
+    """冻结数据缺了必需的代码 —— 连重放都做不了, 更谈不上硬规则。"""
+
+
 def run(data=None, workers: int = 2, fingerprint: str | None = None) -> dict:
     """data 不传 = 读冻结文件、指纹取那个文件的; 传了自己的数据就给它自己的 fingerprint,
     否则记为 "custom"。"""
@@ -178,6 +182,11 @@ def run(data=None, workers: int = 2, fingerprint: str | None = None) -> dict:
         data, fingerprint = load_data(), data_fingerprint()
     else:
         fingerprint = fingerprint or "custom"
+    missing = [s for s in (cs.VIX, cs.VIX3M) if not data.get(s)]
+    if missing or not any(data.get(s) for s in INDEXES):
+        raise DataError("冻结数据不全：缺 " + ", ".join(
+            missing + ([] if any(data.get(s) for s in INDEXES) else ["QQQ 和 SPY"]))
+            + " —— 重跑 scripts/freeze_regression_data.py")
     vd, vv = vix_lookup(data)
     jobs = [(sym, data[sym], vd, vv) for sym in INDEXES if sym in data]
     if workers > 1:
@@ -256,7 +265,11 @@ def main() -> int:
     if a.check:
         return _against_baseline(json.loads(a.check.read_text(encoding="utf-8")))
 
-    res = run(workers=a.workers)
+    try:
+        res = run(workers=a.workers)
+    except DataError as e:
+        print(f"{e}" + ("，基线没有更新" if a.update else ""), file=sys.stderr)
+        return 2
     bad = hard_violations(res)
     if a.out:
         _dump(res, a.out)
