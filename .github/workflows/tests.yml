@@ -26,8 +26,18 @@ jobs:
           python-version: "3.12" # 跟 Dockerfile 一致
           cache: pip
           cache-dependency-path: requirements*.txt
+      # tests/test_risk_alerts.py 的 Python↔JS 对照测试在找不到 node 时会 skip，
+      # 这里显式装上，并在下面要求它们真的跑了。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest tests/ -q
+      - run: python -m pytest tests/ -q -rs
+      - name: 对照测试不许被跳过
+        run: |
+          out=$(python -m pytest tests/test_risk_alerts.py -q -rs)
+          echo "$out"
+          if echo "$out" | grep -q "SKIPPED"; then echo "::error::test_risk_alerts 有测试被跳过"; exit 1; fi
 
   node:
     runs-on: ubuntu-latest
