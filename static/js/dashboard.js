@@ -575,9 +575,6 @@ async function loadPortfolio() {
   currentDataRef.profitTargets = payload.target_settings ?? null;
   currentDataRef.targetProgress = payload.target_progress ?? null;
   currentDataRef._universe = null;    // memoized symbol list is now stale
-  // New statements can hold other names: the risk-light table follows them
-  // (risklights.js, deferred after this file, so defined by the time this runs).
-  if (typeof loadRiskLights === "function") loadRiskLights();
   // Default to the alphabetically-first account (puts U17xxxx ahead of U22xxxx)
   // rather than the merged view — most viewing happens per-account.
   if (!currentDataRef.selected || (currentDataRef.selected !== "ALL" && !accounts[currentDataRef.selected])) {
