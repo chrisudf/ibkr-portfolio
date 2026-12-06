@@ -14,6 +14,8 @@
   <script src="/static/js/risk.js" defer></script>
   <!-- Delta exposure: likewise. -->
   <script src="/static/js/delta.js" defer></script>
+  <!-- Risk lights: likewise. -->
+  <script src="/static/js/risklights.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -117,6 +119,7 @@
           </details>
           <div class="margin-foot" id="risk-table-note"></div>
           <div class="risk-sub-section" id="risk-cash" hidden></div>
+          <div class="risk-sub-section" id="risk-lights" hidden></div>
           <ul class="risk-legend">
             <li><b>超线</b> → 只许替换，不许净新增。线是默认值、没正式采纳，在「设置」里改，账户类型也在那里标。</li>
             <li><b>卖 put 名义</b> = 行权价 × 股数：全部被行权要付的钱，不分价内外。</li>
