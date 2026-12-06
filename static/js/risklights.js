@@ -47,5 +47,6 @@ function loadRiskLights() {
     .catch(exc => renderRiskLights({ rows: [], notes: [`风险灯没取到：${exc.message || exc}`] }));
 }
 
-loadRiskLights();
+// The first load and every reload after an upload or sync come from
+// dashboard.js loadPortfolio(); this only keeps an open page current.
 setInterval(loadRiskLights, RISK_LIGHTS_EVERY_MS);

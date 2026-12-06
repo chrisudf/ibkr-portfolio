@@ -791,12 +791,14 @@ def _held_symbols(accounts: dict) -> list[str]:
         for o in acct.get("options") or []:
             out.add((o.get("underlying") or "").strip().upper())
     out -= {"BOXX", "SGOV"}
-    return sorted(s for s in out if _SYMBOL_RE.match(s))[:risk_lights.MAX_SYMBOLS]
+    return sorted(s for s in out if _SYMBOL_RE.match(s))
 
 
 @app.get("/api/risk/lights")
 def risk_lights_endpoint():
-    symbols = _held_symbols(_load_all_accounts(with_snapshots=False))
+    held = _held_symbols(_load_all_accounts(with_snapshots=False))
+    # A bound on Yahoo calls per refresh; the names past it are named, not dropped silently.
+    symbols, skipped = held[:risk_lights.MAX_SYMBOLS], held[risk_lights.MAX_SYMBOLS:]
     market = _refresh_market()
     with _risk_lights_lock:
         try:
@@ -811,6 +813,8 @@ def risk_lights_endpoint():
             except OSError:
                 app.logger.exception("[risk-lights] cache write failed")
     out = risk_lights.section(symbols, fresh, (market or {}).get("vix"))
+    if skipped:
+        out["notes"].append(f"持仓超过 {risk_lights.MAX_SYMBOLS} 只，这些没算：{', '.join(skipped)}")
     return jsonify({"source": "Yahoo Finance", **out})
 
 

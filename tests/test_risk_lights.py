@@ -141,3 +141,15 @@ def test_endpoint_lights_held_names_with_the_cached_vix(client, monkeypatch):
     assert list(cached["names"]) == ["SOXL"]
     c.get("/api/risk/lights")
     assert len(fetched) == 1                                # cached inside the TTL
+
+
+def test_names_past_the_cap_are_named_not_dropped_silently(client, monkeypatch):
+    c, _ = client
+    monkeypatch.setattr(rl, "MAX_SYMBOLS", 1)
+    monkeypatch.setattr(app_module, "_load_all_accounts", lambda **k: {
+        "U1": {"stocks": [], "options": [{"underlying": "AAA"}, {"underlying": "BBB"}]}})
+    monkeypatch.setattr(app_module, "_refresh_market", lambda force=False: None)
+    monkeypatch.setattr(rl.cta_state, "fetch_series", lambda sym, now, days: _rows([100] * 260))
+    out = c.get("/api/risk/lights").get_json()
+    assert [r["symbol"] for r in out["rows"]] == ["AAA"]
+    assert any("BBB" in n and "没算" in n for n in out["notes"])
