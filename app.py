@@ -27,7 +27,7 @@ from parser.flex_fetch import (FLEX_BUDGET_SEC, FLEX_CONFIG_NOTES,
                                parse_accounts_env, poll_statement)
 from parser.dataroma import fetch_all as fetch_all_13f
 from parser.quotes import needed_closes, refresh_after, resolve_closes
-from parser import cta_state, notify
+from parser import cta_state, notify, risk_lights
 from parser.risk_alerts import evaluate as evaluate_risk_alerts
 from parser.ibkr_flex_csv import describe_sections
 from parser.snapshots import MAX_KEEP, load_snapshots, record_snapshot
@@ -765,6 +765,57 @@ def market_cta():
     section = cta_state.market_section(market, datetime.now(timezone.utc).date())
     return jsonify({"source": "Yahoo Finance", **section,
                     "fetched_at": (market or {}).get("fetched_at")})
+
+
+# --- Risk lights for the names held (parser/risk_lights.py) ----------------
+#
+# Three yes/no lights per held name: 15% under its 52-week high close, under
+# its 200-day average, and the market light (VIX > 25 or inverted) from the
+# CTA cache above. Same lines as watchlist-scanner and TickerWing. One daily
+# series per name from Yahoo, refreshed at most every risk_lights.TTL_SEC;
+# only the ticker symbols leave, never a position.
+
+RISK_LIGHTS_CACHE = UPLOAD_DIR / ".risk_lights_cache.json"
+_risk_lights_lock = Lock()
+
+
+def _held_symbols(accounts: dict) -> list[str]:
+    """Stocks held long or short, and every option underlying, across all
+    accounts; cash parked in BOXX/SGOV is not a risk position."""
+    out: set[str] = set()
+    for acct in accounts.values():
+        for s in acct.get("stocks") or []:
+            sym = (s.get("symbol") or "").strip().upper()
+            if (s.get("quantity") or 0) != 0:
+                out.add(sym)
+        for o in acct.get("options") or []:
+            out.add((o.get("underlying") or "").strip().upper())
+    out -= {"BOXX", "SGOV"}
+    return sorted(s for s in out if _SYMBOL_RE.match(s))
+
+
+@app.get("/api/risk/lights")
+def risk_lights_endpoint():
+    held = _held_symbols(_load_all_accounts(with_snapshots=False))
+    # A bound on Yahoo calls per refresh; the names past it are named, not dropped silently.
+    symbols, skipped = held[:risk_lights.MAX_SYMBOLS], held[risk_lights.MAX_SYMBOLS:]
+    market = _refresh_market()
+    with _risk_lights_lock:
+        try:
+            with RISK_LIGHTS_CACHE.open(encoding="utf-8") as fh:
+                cache = json.load(fh)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            cache = None
+        fresh = risk_lights.refresh(symbols, cache if isinstance(cache, dict) else None)
+        if fresh != cache:
+            try:
+                _atomic_write_json(RISK_LIGHTS_CACHE, fresh)
+            except OSError:
+                app.logger.exception("[risk-lights] cache write failed")
+    out = risk_lights.section(symbols, fresh, (market or {}).get("vix"))
+    if skipped:
+        out["notes"].append(f"持仓超过 {risk_lights.MAX_SYMBOLS} 只，这些没算：{', '.join(skipped)}")
+    return jsonify({"source": "Yahoo Finance", **out})
 
 
 @app.get("/api/settings/risk")
