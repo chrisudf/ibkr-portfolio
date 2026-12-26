@@ -42,12 +42,25 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <div id="stale-banner" class="stale-banner" role="status" hidden></div>
+  <dialog id="pdf-review" aria-labelledby="pdf-title">
+    <form method="dialog">
+      <h2 id="pdf-title">核对 PDF 报表</h2>
+      <p id="pdf-summary"></p>
+      <label>账户编号<input id="pdf-account" required maxlength="32" pattern="[a-zA-Z0-9_\-]+" autocomplete="off"></label>
+      <label>报表截止日<input id="pdf-date" type="date" required></label>
+      <p class="muted">请与原报表核对。确认后会更新这个账户的持仓。若金额或持仓数量有误，请取消并改用 CSV。</p>
+      <div class="actions">
+        <button class="refresh" value="cancel" formnovalidate>取消</button>
+        <button class="upload" value="save">确认导入</button>
+      </div>
+    </form>
+  </dialog>
 
   <main id="root">
     <section class="empty-state" id="empty">
       <h1>从 IBKR 报表生成持仓面板</h1>
       <p>支持上传 Activity Statement / Realized Summary 的 <b>.csv</b> 或 <b>.pdf</b> 文件。</p>
-      <p class="hint">推荐使用 CSV（解析更准）。文件不会离开你的电脑。</p>
+      <p class="hint">推荐使用 CSV。报表上传到当前服务端解析，PDF 导入前请核对识别结果。</p>
     </section>
 
     <section class="dashboard" id="dashboard" hidden>

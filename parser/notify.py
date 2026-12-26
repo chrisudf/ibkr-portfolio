@@ -20,6 +20,9 @@ What does NOT mail on its own:
     once as a baseline, so the mailbox proves the channel works and every
     later mail is a real change.
 
+A gap in a statement mails once per missing input. Affected alarms stay
+pending until the relevant rules can be checked, while other rules still run.
+
 A failure to compute the verdict mails once ("could not judge") and then
 stays quiet until the verdict comes back: silence must not be mistaken for
 all clear, and an outage must not mail every few minutes.
@@ -40,6 +43,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from collections import Counter
 from typing import Any, Callable
 
 RESEND_URL = "https://api.resend.com/emails"
@@ -52,21 +56,76 @@ class NotifyError(RuntimeError):
     pass
 
 
-def flatten(alerts: dict) -> dict[str, dict]:
-    """Every item in the verdict as {scoped key: {"tone", "text", "where"}}.
+def _accounts(alerts: dict):
+    """Scope by stable internal ID. Legacy callers have only masked labels."""
+    accounts = alerts.get("accounts") or []
+    masks = Counter(a["id"] for a in accounts)
+    seen = Counter()
+    for acct in accounts:
+        masked = acct["id"]
+        seen[masked] += 1
+        n = seen[masked]
+        scope = acct.get("_scope") or (masked if n == 1 else f"{masked}#{n}")
+        where = acct.get("label") or masked
+        if masks[masked] > 1:
+            where += f"（账户 {n}）"
+        yield scope, where, acct
 
-    Account keys are scoped by the masked account id (the same put can be
-    over a line in two accounts); market keys are already unique.
-    """
+
+def flatten(alerts: dict) -> dict[str, dict]:
+    """Every item in the verdict as {scoped key: {"tone", "text", "where"}}."""
     out: dict[str, dict] = {}
-    for acct in alerts.get("accounts") or []:
-        where = acct.get("label") or acct.get("id") or "?"
+    for scope, where, acct in _accounts(alerts):
         for it in acct.get("items") or []:
-            out[f"{acct.get('id')}|{it['key']}"] = {
+            out[f"{scope}|{it['key']}"] = {
                 "tone": it["tone"], "text": it["text"], "where": where}
     for it in (alerts.get("market") or {}).get("items") or []:
         out[f"market|{it['key']}"] = {"tone": it["tone"], "text": it["text"], "where": "市场"}
     return out
+
+
+def _migrate(state: dict, accounts: list, items: dict) -> dict:
+    """Upgrade old masked keys without re-mailing every existing alarm.
+
+    A legacy collision recorded at most one alarm. Credit that one to a
+    matching active account, leaving the others new and independently tracked.
+    """
+    aliases: dict[str, list[str]] = {}
+    for scope, _, acct in accounts:
+        if acct.get("_scope"):
+            aliases.setdefault(acct["id"], []).append(scope)
+    if not aliases or "keys" not in state:
+        return state
+
+    def upgrade(key):
+        old, _, rule = key.partition("|")
+        if old not in aliases:
+            return key
+        candidates = [f"{scope}|{rule}" for scope in aliases[old]]
+        return next((k for k in candidates if k in items), candidates[0])
+
+    return {**state, "keys": [upgrade(k) for k in state["keys"]],
+            "pending_cleared": [upgrade(k) for k in state.get("pending_cleared") or []],
+            "texts": {upgrade(k): v for k, v in (state.get("texts") or {}).items()}}
+
+
+# Only rules dependent on a missing input wait. A missing cash ledger must
+# not hold up a genuine stock recovery, or erase a previous drawdown alarm.
+_UNCHECKED = {
+    "positions": {"line", "noncore", "cash", "put", "stock"},
+    "contracts": {"line", "noncore", "cash", "put"},
+    "nav": {"line", "noncore", "cash", "pm", "breaker"},
+    "flows": {"breaker"},
+    "history": {"breaker"},
+}
+
+
+def _deferred(key: str, blocked: dict[str, set[str]]) -> bool:
+    scope, _, rule = key.partition("|")
+    if scope == "market":
+        return False
+    # An omitted account is not proof that its positions closed.
+    return scope not in blocked or rule.partition(":")[0] in blocked[scope]
 
 
 def plan(state: dict | None, alerts: dict | None, error: str | None = None) -> tuple[dict | None, dict]:
@@ -87,19 +146,43 @@ def plan(state: dict | None, alerts: dict | None, error: str | None = None) -> t
         return mail, {**state, "failing": True}
 
     items = flatten(alerts or {})
+    accounts = list(_accounts(alerts or {}))
+    state = _migrate(state, accounts, items)
+    blocked = {}
+    gaps = {}
+    for scope, where, acct in accounts:
+        blocked[scope] = set()
+        for reason, text in (acct.get("unassessed") or {}).items():
+            blocked[scope].update(_UNCHECKED.get(reason, ()))
+            gaps[f"{scope}|{reason}"] = f"[{where}] {text}"
     first = "keys" not in state
     prev = set(state.get("keys") or [])
     new = [k for k in items if k not in prev]
-    cleared = sorted(prev - set(items))
-    new_state = {"keys": sorted(items), "failing": False,
+    absent = prev - set(items)
+    deferred = {k for k in absent if _deferred(k, blocked)}
+    cleared = absent - deferred
+    new_state = {"keys": sorted(set(items) | deferred), "failing": False,
                  "pending_cleared": [], "texts": {k: v["text"] for k, v in items.items()}}
     # Clears that have not been mailed yet ride along with the next mail.
     carried = [k for k in state.get("pending_cleared") or [] if k not in items]
-    cleared_all = sorted(set(carried) | set(cleared))
+    cleared_all = sorted(set(carried) | cleared)
     recovered = bool(state.get("failing"))
     old_texts = state.get("texts") or {}
+    locations = {**(state.get("locations") or {}), **{s: label for s, label, _ in accounts}}
+    locations["market"] = "市场"
+    # Keep labels for omitted accounts so a delayed clearance still says whose
+    # alarm ended, even if two accounts share the same mask and rule.
+    scopes = {key.partition("|")[0] for key in [*new_state["keys"], *cleared_all]}
+    new_state["locations"] = {s: locations[s] for s in scopes if s in locations}
 
-    if not new and not first and not recovered:
+    # Keep the last confirmed alert across partial statements without calling
+    # it either "cleared" or "still standing" in mail about other events.
+    new_state["texts"].update({k: old_texts[k] for k in deferred if k in old_texts})
+    if gaps:
+        new_state["gaps"] = sorted(gaps)
+    new_gap = bool(set(gaps) - set(state.get("gaps") or []))
+
+    if not new and not first and not recovered and not new_gap:
         new_state["pending_cleared"] = cleared_all
         # Keep the cleared items' last texts until the mail that lists them.
         new_state["texts"].update({k: old_texts[k] for k in cleared_all if k in old_texts})
@@ -111,14 +194,19 @@ def plan(state: dict | None, alerts: dict | None, error: str | None = None) -> t
 
     new_rows = rows(new) if not first else []
     standing = rows([k for k in items if k in prev] if not first else list(items))
-    cleared_rows = [{"key": k, "text": old_texts.get(k, k.split("|", 1)[-1])} for k in cleared_all]
+    cleared_rows = [{"key": k, "text": old_texts.get(k, k.split("|", 1)[-1]),
+                     "where": locations.get(k.partition("|")[0], "")} for k in cleared_all]
 
     if first:
         subject = f"{SUBJECT_PREFIX}已开启，当前 {len(standing)} 条在线"
+        if gaps:
+            subject += "，部分风险未判"
     elif new_rows:
         worst = new_rows[0]
         subject = (f"{SUBJECT_PREFIX}{_TONE_MARK.get(worst['tone'], '')} {worst['where']}："
                    f"{_short(worst['text'])}" + (f" 等 {len(new_rows)} 条" if len(new_rows) > 1 else ""))
+    elif new_gap:
+        subject = f"{SUBJECT_PREFIX}部分风险未判，请检查报表"
     else:
         subject = f"{SUBJECT_PREFIX}结论已恢复，当前 {len(standing)} 条在线"
 
@@ -131,8 +219,15 @@ def plan(state: dict | None, alerts: dict | None, error: str | None = None) -> t
         lines += ["", "新出现："] + [_line(r) for r in new_rows]
     if standing:
         lines += ["", "当前在线：" if first else "一直在线："] + [_line(r) for r in standing]
+    if gaps:
+        lines += ["", "未判："] + [f"  · {message}" for message in gaps.values()]
+    if deferred:
+        lines.append(f"另有 {len(deferred)} 条上次告警本次无法复核，保留至数据恢复。")
     if cleared_rows:
-        lines += ["", "已解除："] + [f"  ✓ {r['text']}" for r in cleared_rows]
+        lines += ["", "已解除："]
+        for row in cleared_rows:
+            where = f"[{row['where']}] " if row["where"] else ""
+            lines.append(f"  ✓ {where}{row['text']}")
     if alerts and alerts.get("notes"):
         lines += ["", "说明："] + [f"  · {n}" for n in alerts["notes"]]
     market_notes = ((alerts or {}).get("market") or {}).get("notes") or []

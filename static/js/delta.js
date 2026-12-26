@@ -145,10 +145,11 @@ function deltaAsOf(data) {
   const period = ((data && data.statement) || {}).Period || "";
   const iso = period.match(/\d{4}-\d{2}-\d{2}/g);
   if (iso) return iso.sort()[iso.length - 1];
-  const b = parsePeriodBounds(period);
-  if (!b) return "";
+  const named = [...period.matchAll(/([A-Za-z]+) (\d{1,2}), (\d{4})/g)].pop();
+  const month = named && MONTH_NUM[named[1].toLowerCase()];
+  if (!month) return "";
   const p2 = (n) => String(n).padStart(2, "0");
-  return `${b[1].y}-${p2(b[1].m)}-${p2(b[1].d)}`;
+  return `${named[3]}-${p2(month)}-${p2(named[2])}`;
 }
 
 // "2026-11-05" → that date's UTC midnight, the clock parseExpiryTs uses. An
@@ -410,8 +411,13 @@ function computeDeltaView() {
     const closes = (currentDataRef.underlyingCloses || {}).closes || {};
     const dayOf = (id) => deltaAsOf(accounts[id]);
     const merged = ids.length > 1;
-    const books = ids.map(id => deltaBook(accounts[id],
-      deltaPricer(accounts, closes, dayOf(id), dayOf), deltaDayTs(dayOf(id)), merged ? id : ""));
+    const books = ids.map(id => {
+      const day = dayOf(id);
+      // Two unknown dates are not evidence of the same trading day.
+      const price = day ? deltaPricer(accounts, closes, day, dayOf)
+        : deltaPricer({ [id]: accounts[id] }, {}, "", dayOf);
+      return deltaBook(accounts[id], price, deltaDayTs(day), merged ? id : "");
+    });
     const book = merged ? mergeDeltaBooks(books) : books[0];
     const putWeight = {};
     if (book.totalNav > 0) {
