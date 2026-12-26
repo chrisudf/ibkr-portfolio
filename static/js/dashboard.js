@@ -545,6 +545,18 @@ function renderAccountSwitcher() {
   });
 }
 
+function showTab(tab) {
+  $("tab-main").hidden = tab !== "main";
+  $("tab-extra").hidden = tab !== "extra";
+  document.querySelectorAll("#tab-switcher button").forEach(b => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+    b.setAttribute("aria-pressed", String(b.dataset.tab === tab));
+  });
+  // The treemap sizes its tiles from the panel's width, which is 0 while the
+  // tab is hidden: redraw in case the account changed on the other tab.
+  if (tab === "main" && currentDataRef.data) renderSelected();
+}
+
 function renderSelected() {
   const accounts = currentDataRef.allAccounts;
   const sel = currentDataRef.selected;
@@ -3316,6 +3328,9 @@ document.addEventListener("DOMContentLoaded", () => {
     await loadPortfolio();
     setTimeout(() => $("status").textContent = "", 2500);
   });
+
+  document.querySelectorAll("#tab-switcher button").forEach(b =>
+    b.addEventListener("click", () => showTab(b.dataset.tab)));
 
   attachSorters(currentDataRef);
 
