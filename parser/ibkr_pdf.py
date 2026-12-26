@@ -6,6 +6,7 @@ rows through the CSV parser so the schema stays in one place.
 """
 from __future__ import annotations
 
+import csv
 import io
 from typing import Any
 
@@ -21,16 +22,16 @@ def parse_ibkr_pdf(content: bytes) -> dict[str, Any]:
     if pdfplumber is None:
         raise RuntimeError("pdfplumber is not installed; run `pip install pdfplumber`. ")
 
-    csv_rows: list[str] = []
+    reconstructed = io.StringIO()
+    writer = csv.writer(reconstructed)
     current_section: str | None = None
 
     def emit(section: str, kind: str, cols: list[str]) -> None:
-        safe = [c.replace(",", " ") if c else "" for c in cols]
-        csv_rows.append(",".join([section, kind, *safe]))
+        # Let CSV quote commas in descriptions and grouped numeric amounts.
+        writer.writerow([section, kind, *cols])
 
     with pdfplumber.open(io.BytesIO(content)) as pdf:
         for page in pdf.pages:
-            text = page.extract_text() or ""
             for tbl in page.extract_tables() or []:
                 if not tbl or not tbl[0]:
                     continue
@@ -54,5 +55,4 @@ def parse_ibkr_pdf(content: bytes) -> dict[str, Any]:
                     for r in tbl[1:]:
                         emit(current_section, "Data", [c or "" for c in r])
 
-    reconstructed = "\n".join(csv_rows)
-    return parse_ibkr_csv(reconstructed)
+    return parse_ibkr_csv(reconstructed.getvalue())

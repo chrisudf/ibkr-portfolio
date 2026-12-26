@@ -3,25 +3,57 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from collections import defaultdict
 from typing import Any
 
 
-def _to_float(value: str) -> float:
-    if value is None or value == "":
-        return 0.0
+def _number(value: str | None) -> float | None:
+    """Parse statement numbers without treating a missing/invalid amount as zero."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.startswith("(") and value.endswith(")"):
+        value = "-" + value[1:-1]
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", value):
+        value = value.replace(",", "")
     try:
-        return float(value)
+        result = float(value)
     except ValueError:
-        return 0.0
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _to_float(value: str | None) -> float:
+    return _number(value) or 0.0
+
+
+def _data_quality(*, nav_present: bool, flows_complete: bool,
+                  stock: float, options: float, has_stocks: bool,
+                  has_options: bool, bad_position: bool, cash_only: bool) -> dict[str, Any]:
+    """Distinguish missing detail from confirmed empty positions per account."""
+    if bad_position:
+        status = "partial"
+    elif not has_stocks and not has_options:
+        status = "empty" if nav_present and not stock and not options and cash_only else "missing"
+    elif not nav_present or (stock and not has_stocks) or (options and not has_options):
+        status = "partial"
+    else:
+        status = "complete"
+    return {
+        "nav_present": nav_present,
+        "flows_complete": flows_complete,
+        "positions_status": status,
+        "positions_complete": status in ("complete", "empty"),
+    }
 
 
 # Underlying accepts digits and one internal space: corporate-action-adjusted
 # contracts are spelled "COHR1 17OCT25 85 P" and class shares "BRK B ...".
 # Non-greedy so the expiry token, not the regex, decides where the ticker ends.
 _OPTION_RE = re.compile(
-    r"^(?P<underlying>[A-Z][A-Z0-9\. ]*?)\s+(?P<expiry>\d{1,2}[A-Z]{3}\d{2})\s+(?P<strike>[\d\.]+)\s+(?P<right>[CP])$"
+    r"^(?P<underlying>[A-Z][A-Z0-9\. ]*?)\s+(?P<expiry>\d{1,2}[A-Z]{3}\d{2})\s+(?P<strike>\d+(?:\.\d+)?)\s+(?P<right>[CP])$"
 )
 
 
@@ -238,30 +270,36 @@ def parse_ibkr_csv(content: str) -> dict[str, Any]:
 
     # --- Net Asset Value ---
     nav_rows = sections.get("Net Asset Value", {}).get("rows", [])
-    nav: dict[str, float] = {}
+    nav: dict[str, float | None] = {}
     for r in nav_rows:
         cls = (r.get("Asset Class") or "").strip()
         if not cls:
             continue
-        nav[cls] = _to_float(r.get("Current Total", "0"))
+        raw = r.get("Current Total", "").strip()
+        if raw or cls == "Total":
+            nav[cls] = _number(raw)
 
-    twr = 0.0
+    twr = None
     for r in nav_rows:
         for v in r.values():
             if isinstance(v, str) and v.endswith("%"):
-                try:
-                    twr = float(v.replace("%", "")) / 100
+                pct = _number(v[:-1])
+                if pct is not None:
+                    twr = pct / 100
                     break
-                except ValueError:
-                    pass
 
     # --- Open Positions (stocks + options) ---
     stocks: list[dict[str, Any]] = []
     options: list[dict[str, Any]] = []
+    bad_position = False
     for r in sections.get("Open Positions", {}).get("rows", []):
         if r.get("_kind") != "Data":
             continue
         cat = r.get("Asset Category", "")
+        if cat != "Stocks" and "Options" not in cat:
+            if not cat.strip():
+                bad_position = True
+            continue
         qty = _to_float(r.get("Quantity", "0"))
         cost_basis = _to_float(r.get("Cost Basis", "0"))
         value = _to_float(r.get("Value", "0"))
@@ -269,6 +307,9 @@ def parse_ibkr_csv(content: str) -> dict[str, Any]:
         close_price = _to_float(r.get("Close Price", "0"))
         upl = _to_float(r.get("Unrealized P/L", "0"))
         symbol = r.get("Symbol", "")
+        if (not symbol.strip() or not qty or _number(r.get("Value")) is None
+                or any(field in r and _number(r[field]) is None for field in ("Cost Basis", "Close Price"))):
+            bad_position = True
 
         if cat == "Stocks":
             stocks.append({
@@ -282,6 +323,8 @@ def parse_ibkr_csv(content: str) -> dict[str, Any]:
             })
         elif "Options" in cat:
             parsed = _parse_option_symbol(symbol) or {}
+            if not parsed or parsed["strike"] <= 0 or (r.get("Mult") and _to_float(r["Mult"]) <= 0):
+                bad_position = True
             options.append({
                 "symbol": symbol,
                 "underlying": parsed.get("underlying", symbol.split()[0] if symbol else ""),
@@ -297,7 +340,6 @@ def parse_ibkr_csv(content: str) -> dict[str, Any]:
                 "value": value,
                 "unrealized_pl": upl,
             })
-
     # --- Realized & Unrealized Performance Summary ---
     perf_by_symbol: dict[str, dict[str, float]] = {}
     for r in sections.get("Realized & Unrealized Performance Summary", {}).get("rows", []):
@@ -314,11 +356,20 @@ def parse_ibkr_csv(content: str) -> dict[str, Any]:
         }
 
     # --- Aggregate totals ---
-    cash = nav.get("Cash", 0.0)
-    stock_value = nav.get("Stock", 0.0)
-    options_value = nav.get("Options", 0.0)
-    dividend_accruals = nav.get("Dividend Accruals", 0.0)
-    total_nav = nav.get("Total", cash + stock_value + options_value + dividend_accruals)
+    cash = nav.get("Cash") or 0.0
+    stock_value = nav.get("Stock") or 0.0
+    options_value = nav.get("Options") or 0.0
+    dividend_accruals = nav.get("Dividend Accruals") or 0.0
+    nav_present = nav.get("Total") is not None
+    total_nav = nav["Total"] if nav_present else cash + stock_value + options_value + dividend_accruals
+    # A totals-only extraction cannot prove that a missing positions table
+    # means cash only. A genuine cash-only statement can omit both asset rows.
+    quality = _data_quality(
+        nav_present=nav_present, flows_complete=False,  # no external cash ledger in this parser
+        stock=stock_value, options=options_value, has_stocks=bool(stocks), has_options=bool(options),
+        bad_position=bad_position or any(nav[k] is None for k in ("Cash", "Stock", "Options") if k in nav),
+        cash_only="Cash" in nav and abs(total_nav - cash - dividend_accruals) < 0.01,
+    )
 
     realized_total = sum(p["realized_total"] for p in perf_by_symbol.values())
     unrealized_total = sum(p["unrealized_total"] for p in perf_by_symbol.values())
@@ -342,13 +393,15 @@ def parse_ibkr_csv(content: str) -> dict[str, Any]:
     return {
         "account": account,
         "statement": statement,
+        "data_quality": quality,
         "nav": {
             "cash": cash,
             "stock": stock_value,
             "options": options_value,
             "dividend_accruals": dividend_accruals,
             "total": total_nav,
-            "twr": twr,
+            "twr": twr or 0.0,
+            "twr_available": twr is not None,
         },
         "stocks": stocks,
         "options": options,

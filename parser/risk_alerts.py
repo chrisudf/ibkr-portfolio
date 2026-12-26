@@ -41,17 +41,22 @@ those are new events, not the old one continuing.
 
 Account ids are masked the way the page masks them (maskAccountId). Nothing
 here prints a NAV or a dollar position size: the texts are ratios, contract
-names and percentages, fit for a lock screen.
+names and percentages, fit for a lock screen. Optional `unassessed` records
+which inputs are missing independently of any known alerts. The mail planner
+uses `_scope` for identity. Strip that private field before serving JSON.
 """
 from __future__ import annotations
 
+import hashlib
 import math
+from collections import Counter
 import re
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from .quotes import needed_closes
+from .snapshots import _as_of_date
 
 # Must equal risk.js RISK_DEFAULTS (the parity test compares them).
 RISK_DEFAULTS: dict[str, float] = {
@@ -503,13 +508,23 @@ def risk_contract(p: dict) -> str:
 
 def account_column(acct_id: str, data: dict, cfg: dict, price_book: dict[str, float]) -> dict:
     """One account's column, as renderRiskGate builds it."""
-    book = risk_book(data, cfg, price_book)
+    # Only explicit gaps disable rules. Older statements have no coverage flags.
+    quality = data.get("data_quality") or {}
+    positions_ok = quality.get("positions_complete") is not False
+    flows_ok = quality.get("flows_complete") is not False
+    nav_ok = quality.get("nav_present") is not False
+    positions = data if positions_ok else {"nav": data.get("nav")}
+    book = risk_book(positions, cfg, price_book)
+    if not nav_ok:
+        book["nav"] = 0
     kind = (cfg["accounts"].get(acct_id) or {}).get("kind") or None
     judge = risk_judge(book, cfg)
-    dd = risk_drawdown(data.get("nav_history"), data.get("cash_flows"), cfg["drawdown_days"])
+    dd = (risk_drawdown(data.get("nav_history"), data.get("cash_flows"), cfg["drawdown_days"])
+          if nav_ok and flows_ok else None)
     pm = risk_pm_buffer(book["nav"], cfg["pm_floor"], cfg["pm_warn"]) if kind == "pm" else None
-    weeks = risk_cash_weeks(data.get("options"), book["cashLike"]) if kind == "cash" else None
-    stops = risk_underwater(data, cfg)
+    weeks = (risk_cash_weeks(data.get("options"), book["cashLike"])
+             if kind == "cash" and positions_ok and nav_ok else None)
+    stops = risk_underwater(positions, cfg)
     return {"id": acct_id, "kind": kind, "book": book, "judge": judge, "dd": dd, "pm": pm,
             "weeks": weeks, "stops": stops,
             "verdict": risk_verdict(judge, dd, pm, weeks, cfg, stops)}
@@ -570,29 +585,74 @@ def _items(col: dict, cfg: dict) -> list[dict]:
     return out
 
 
-def _as_of(data: dict) -> str:
-    hist = data.get("nav_history") or []
-    return str(hist[-1].get("date") or "") if hist else ""
+def _unassessed(data: dict, col: dict) -> dict[str, str]:
+    quality = data.get("data_quality") or {}
+    gaps = {}
+    if quality.get("positions_complete") is False:
+        gaps["positions"] = "持仓不完整，持仓风险未判"
+    if quality.get("flows_complete") is False:
+        gaps["flows"] = "缺少出入金流水，回撤未判"
+    if quality.get("nav_present") is False:
+        gaps["nav"] = "缺少净值，净值相关规则未判"
+    if quality and col["dd"] is None and not ("flows" in gaps or "nav" in gaps):
+        gaps["history"] = "净值历史不足，回撤未判"
+    unparsed = col["judge"]["unparsed"]
+    if "positions" in gaps:
+        # The exposure calculation skipped the entire incomplete book.
+        # Still identify malformed shorts in the report's diagnostic.
+        unparsed = sum(-_num(o.get("quantity")) for o in data.get("options") or []
+                       if _num(o.get("quantity")) < 0
+                       and (o.get("right") not in ("C", "P") or _num(o.get("strike")) <= 0))
+    if unparsed:
+        gaps["contracts"] = f"{unparsed:g} 张卖出合约未判"
+    return gaps
 
 
 def evaluate(accounts: dict[str, dict], risk_settings: dict | None,
-             position_settings: dict | None, quotes_cache: dict | None = None) -> dict:
-    """The verdict for every saved account. See the module docstring."""
+             position_settings: dict | None, quotes_cache: dict | None = None, *,
+             internal: bool = False) -> dict:
+    """Judge each statement using only marks from its own closing date."""
     cfg = risk_config(risk_settings, position_settings)
-    price_book = build_price_book(accounts, pick_closes(quotes_cache, accounts))
+    dates = {k: _as_of_date(a) for k, a in accounts.items()}
+    # No date means no sharing, even with another undated account.
+    groups: dict[tuple[str, str], dict] = {}
+    for k, day in dates.items():
+        groups.setdefault((day, "" if day else k), {})[k] = accounts[k]
+    books = {}
+    for group in groups.values():
+        prices = build_price_book(group, pick_closes(quotes_cache, group))
+        for acct_id in group:
+            books[acct_id] = prices
+
+    masks = Counter(mask_account_id(k) for k in accounts)
     out_accounts = []
     for acct_id in sorted(accounts):
-        col = account_column(acct_id, accounts[acct_id], cfg, price_book)
+        data = accounts[acct_id]
+        col = account_column(acct_id, data, cfg, books[acct_id])
         label = (cfg["accounts"].get(acct_id) or {}).get("label") or ""
-        out_accounts.append({
-            "id": mask_account_id(acct_id),
+        masked = mask_account_id(acct_id)
+        row = {
+            "id": masked,
             "label": label,
             "kind": col["kind"],
-            "as_of": _as_of(accounts[acct_id]),
+            "as_of": dates[acct_id],
             "level": col["verdict"]["level"],
             "brief": risk_brief(col["verdict"], cfg),
             "items": _items(col, cfg),
-        })
+        }
+        gaps = _unassessed(data, col)
+        if gaps:
+            row["unassessed"] = gaps
+            reasons = " · ".join(gaps.values())
+            if row["level"] == "ok":
+                row["level"], row["brief"] = "amber", reasons
+            else:
+                row["brief"] += " · " + reasons
+        if internal or masks[masked] > 1:
+            # A stable local identifier, independent of account order, label
+            # and mask collisions. Never include it in messages or public JSON.
+            row["_scope"] = hashlib.sha256(acct_id.encode()).hexdigest()[:24]
+        out_accounts.append(row)
     notes = []
     if cfg["core"] is None:
         notes.append("核心持仓没读到，非核心线未判")

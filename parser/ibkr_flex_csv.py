@@ -13,19 +13,11 @@ import csv
 import io
 import re
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
+from .ibkr_csv import _data_quality, _number, _to_float
 from .returns import compute_account_returns
-
-
-def _to_float(v: str) -> float:
-    if v is None or v == "":
-        return 0.0
-    try:
-        return float(v)
-    except ValueError:
-        return 0.0
 
 
 def _fmt_iso_date(yyyymmdd: str) -> str:
@@ -56,12 +48,12 @@ def _classify_section(header: list[str]) -> str:
         return "NAV"
     if {"RealizedShortTermProfit", "UnrealizedProfit", "Symbol", "AssetClass"} <= cols:
         return "MTMPerformance"
+    # The "MTM Performance Summary in Base" / "Profit & Loss" section that
+    # can ship TWR alongside FromDate/ToDate, StartingValue and EndingValue.
+    if {"StartingValue", "EndingValue", "FromDate", "ToDate"} <= cols:
+        return "PnLSummary"
     if "StartingCash" in cols and "EndingCash" in cols:
         return "ChangeInNAV"
-    # The "MTM Performance Summary in Base" / "Profit & Loss" section that
-    # ships TWR alongside FromDate/ToDate, StartingValue and EndingValue.
-    if {"TWR", "StartingValue", "EndingValue", "FromDate", "ToDate"} <= cols:
-        return "PnLSummary"
     if {"PositionValue", "MarkPrice", "Quantity", "CostBasisMoney"} <= cols:
         return "OpenPositions"
     if {"TradeDate", "TradePrice"} <= cols or "OrigTradePrice" in cols:
@@ -110,8 +102,10 @@ def _empty_account() -> dict[str, Any]:
         "_div_ids": set(),
         "_div_synth_seq": {},  # synth-key occurrence counter, like _cf_synth_seq
         "_sof_seen": False,  # any Statement of Funds row ingested; stripped
+        "_bad_flow": False,
+        "_bad_position": False,
+        "_nav_present": False,
         "_nav_date": "",   # latest ReportDate seen in the NAV series; stripped
-        "_starting_cash": 0.0,
         "_from_date": "",
         "_to_date": "",
     }
@@ -165,28 +159,52 @@ def _ingest_nav(account: dict[str, Any], row: dict[str, str]) -> None:
     """
     nav = account["nav"]
     rd = row.get("ReportDate", "")
+    if not _parse_date(rd):
+        return
     # Every dated row joins the history (dict dedupes repeated dates,
     # later row wins) regardless of arrival order.
-    if rd:
-        account["_nav_rows"][rd] = _to_float(row.get("Total"))
+    total = _number(row.get("Total"))
+    if total is not None:
+        account["_nav_rows"][rd] = total
     seen = account.get("_nav_date", "")
-    if rd and seen and rd < seen:
+    if rd < seen:
         return
     nav["cash"] = _to_float(row.get("Cash"))
     nav["stock"] = _to_float(row.get("Stock"))
     nav["options"] = _to_float(row.get("Options"))
     nav["dividend_accruals"] = _to_float(row.get("DividendAccruals"))
-    nav["total"] = _to_float(row.get("Total"))
-    if rd:
-        account["_nav_date"] = rd
-        # Keep the most recent report date around as a fallback period.
-        account["statement"]["_report_date"] = _fmt_iso_date(rd)
+    nav["total"] = total or 0.0
+    # Unused buckets can be blank. Only treat those as zero when the other
+    # values reconcile to the reported total. Reject non-numeric text.
+    fields = [row[k].strip() for k in ("Cash", "Stock", "Options")]
+    known = nav["cash"] + nav["stock"] + nav["options"] + nav["dividend_accruals"]
+    account["_nav_present"] = (
+        total is not None and any(fields)
+        and all(_number(v) is not None for v in fields if v)
+        and (all(fields) or abs(known - total) < 0.01)
+    )
+    account["_nav_date"] = rd
+    # Keep the most recent report date around as a fallback period.
+    account["statement"]["_report_date"] = _fmt_iso_date(rd)
 
 
 def _ingest_position(account: dict[str, Any], row: dict[str, str]) -> None:
     asset = row.get("AssetClass", "")
+    if asset not in ("STK", "OPT"):
+        # Other asset classes are out of scope. A missing class, however,
+        # could be a malformed stock/option and must not disappear silently.
+        if not asset.strip():
+            account["_bad_position"] = True
+        return
     qty = _to_float(row.get("Quantity"))
+    # Retain malformed contracts for diagnosis, but never certify the book
+    # just because we managed to decode some other position for that account.
+    if not qty or any(_number(row.get(k)) is None
+                      for k in ("MarkPrice", "PositionValue", "CostBasisMoney")):
+        account["_bad_position"] = True
     if asset == "STK":
+        if not row.get("Symbol", "").strip():
+            account["_bad_position"] = True
         account["stocks"].append({
             "symbol": row.get("Symbol", ""),
             "quantity": qty,
@@ -198,14 +216,21 @@ def _ingest_position(account: dict[str, Any], row: dict[str, str]) -> None:
         })
     elif asset == "OPT":
         underlying = row.get("UnderlyingSymbol") or row.get("Symbol", "")
+        if (not underlying.strip() or row.get("Put/Call") not in ("P", "C")
+                or not _parse_date(row.get("Expiry", "")) or _to_float(row.get("Strike")) <= 0
+                or (row.get("Multiplier") and _to_float(row["Multiplier"]) <= 0)):
+            account["_bad_position"] = True
         # Prefer the human description ("COIN 15JAN27 240 C") if IBKR gave it,
         # otherwise synthesise one from the structured columns.
         desc = (row.get("Description") or "").strip()
         if not desc:
+            strike_label = row.get("Strike", "").strip()
+            if "." in strike_label:
+                strike_label = strike_label.rstrip("0").rstrip(".")
             desc = " ".join(filter(None, [
                 underlying,
                 _fmt_expiry(row.get("Expiry", "")),
-                (row.get("Strike", "") or "").rstrip("0").rstrip("."),
+                strike_label,
                 row.get("Put/Call", ""),
             ]))
         account["options"].append({
@@ -254,41 +279,56 @@ def _ingest_performance(account: dict[str, Any], row: dict[str, str]) -> None:
     account["performance"]["unrealized_total"] += unrealized
 
 
-def _ingest_pnl_summary(account: dict[str, Any], row: dict[str, str]) -> None:
-    """The PnL summary section is the goldmine: it carries IBKR's official
-    TWR plus the canonical period bookends. Always prefer this over the
-    ChangeInNAV-derived fallback values."""
-    twr = row.get("TWR", "")
-    if twr:
-        try:
-            account["nav"]["twr"] = float(twr) / 100.0
-        except ValueError:
-            pass
-    from_d, to_d = row.get("FromDate"), row.get("ToDate")
-    if from_d and to_d:
-        account["statement"]["Period"] = f"{_fmt_iso_date(from_d)} → {_fmt_iso_date(to_d)}"
-        account["_from_date"] = from_d
-        account["_to_date"] = to_d
-    starting = _to_float(row.get("StartingValue"))
-    if starting:
-        account["_starting_cash"] = starting
+def _finalize_summary(account: dict[str, Any]) -> float | None:
+    """Resolve period, TWR and initial NAV once, independent of section order.
 
-
-def _ingest_change_in_nav(account: dict[str, Any], row: dict[str, str]) -> None:
-    twr = row.get("TWR") or row.get("TimeWeightedReturn")
-    if twr:
-        try:
-            account["nav"]["twr"] = float(twr) / 100.0
-        except ValueError:
-            pass
-    from_d, to_d = row.get("FromDate"), row.get("ToDate")
-    if from_d and to_d:
-        account["statement"]["Period"] = f"{_fmt_iso_date(from_d)} → {_fmt_iso_date(to_d)}"
-        account["_from_date"] = from_d
-        account["_to_date"] = to_d
-    starting_cash = _to_float(row.get("StartingCash"))
-    if starting_cash:
-        account["_starting_cash"] = starting_cash
+    StartingCash is only one component of NAV. An absent opening balance
+    is distinct from zero in an account first funded during the period.
+    """
+    pnl = account.pop("_pnl", {})
+    change = account.pop("_change", {})
+    rows = [pnl, change]
+    # Prefer a summary for the actual statement end date. Never mix TWR or
+    # opening capital from one period with the dates of another.
+    periods = [(r["FromDate"], r["ToDate"]) for r in rows
+               if _parse_date(r.get("FromDate")) and _parse_date(r.get("ToDate"))
+               and r["FromDate"] <= r["ToDate"]]
+    if periods:
+        start, end = next((p for p in periods if p[1] == account["_nav_date"]), periods[0])
+        account["_from_date"], account["_to_date"] = start, end
+        account["statement"]["Period"] = f"{_fmt_iso_date(start)} → {_fmt_iso_date(end)}"
+        rows = [r for r in rows if (r.get("FromDate"), r.get("ToDate")) == (start, end)]
+    nav = account["nav"]
+    nav["twr_available"] = False
+    for row in rows:
+        twr = _number(row.get("TWR") or row.get("TimeWeightedReturn"))
+        if twr is not None:
+            nav.update(twr=twr / 100, twr_available=True)
+            break
+    if not periods or end != account["_nav_date"]:
+        return None
+    for row in rows:
+        starting = _number(row.get("StartingValue"))
+        if starting is not None:
+            return starting
+    history = account["_nav_rows"]
+    start_date = _parse_date(start)
+    if start_date > date.min:
+        prior = (start_date - timedelta(days=1)).strftime("%Y%m%d")
+        if prior in history:
+            return history[prior]
+    # Preserve newly funded books: the first observed NAV less the transfers
+    # through that close must corroborate a zero or tiny cash opening balance.
+    # A low cash balance alone says nothing about existing stocks.
+    cash = _number(change.get("StartingCash")) if change in rows else None
+    if cash is not None and 0 <= cash <= 1 and account["_cash_flows"] and not account["_bad_flow"]:
+        first = min((d for d in history if d >= start), default=None)
+        if first and any(amount > 0 for _, amount in account["_cash_flows"]):
+            posted = sum(amount for d, amount in account["_cash_flows"]
+                         if start_date <= d <= _parse_date(first))
+            if abs(history[first] - posted - cash) < 0.01:
+                return cash
+    return None
 
 
 # IBKR Activity codes that represent external investor cash flows.
@@ -765,9 +805,12 @@ def _finalize_cost_history(account: dict[str, Any]) -> None:
 
 
 def _ingest_statement_of_funds(account: dict[str, Any], row: dict[str, str]) -> None:
-    account["_sof_seen"] = True
+    # An account with ledger entries but no transfers has a known zero flow.
+    # A header alone (or rows belonging only to other accounts) proves nothing.
+    code = row.get("ActivityCode", "").strip()
+    if code:
+        account["_sof_seen"] = True
     _ingest_trade_cost(account, row)
-    code = row.get("ActivityCode", "")
     if code in _DIV_GROSS_CODES or code in _DIV_TAX_CODES:
         d = _parse_date(row.get("Date", "") or row.get("SettleDate", ""))
         amount = _to_float(row.get("Amount"))
@@ -800,9 +843,10 @@ def _ingest_statement_of_funds(account: dict[str, Any], row: dict[str, str]) -> 
     # non-Flex statements do not always carry it, and a flow booked on a
     # slightly wrong day still beats dropping it from the ledger entirely.
     d = _parse_date(row.get("ReportDate", "")) or _parse_date(row.get("Date", ""))
-    if d is None:
+    amount = _number(row.get("Amount"))
+    if d is None or amount is None:
+        account["_bad_flow"] = True
         return
-    amount = _to_float(row.get("Amount"))
     if amount == 0:
         return
     flow_id = _cash_flow_id(account, row, d, code, amount)
@@ -863,9 +907,9 @@ def parse_ibkr_flex_csv(content: str) -> dict[str, Any]:
             elif kind == "MTMPerformance":
                 _ingest_performance(acct, row)
             elif kind == "ChangeInNAV":
-                _ingest_change_in_nav(acct, row)
+                acct["_change"] = row
             elif kind == "PnLSummary":
-                _ingest_pnl_summary(acct, row)
+                acct["_pnl"] = row
             elif kind == "StatementOfFunds":
                 _ingest_statement_of_funds(acct, row)
             elif kind == "CashTransactions":
@@ -873,6 +917,15 @@ def parse_ibkr_flex_csv(content: str) -> dict[str, Any]:
 
     # Sort + finalize each account
     for acct in accounts.values():
+        starting_nav = _finalize_summary(acct)
+        acct["data_quality"] = _data_quality(
+            nav_present=acct.pop("_nav_present"),
+            flows_complete=not acct.pop("_bad_flow") and acct["_sof_seen"],
+            stock=acct["nav"]["stock"], options=acct["nav"]["options"],
+            has_stocks=bool(acct["stocks"]), has_options=bool(acct["options"]),
+            bad_position=acct.pop("_bad_position"),
+            cash_only=True,  # Flex NAV explicitly reports both Stock and Options, including zero.
+        )
         # If we never got a proper period from ChangeInNAV, fall back to the
         # NAV ReportDate so the dashboard still has something readable.
         if not acct["statement"].get("Period"):
@@ -896,19 +949,22 @@ def parse_ibkr_flex_csv(content: str) -> dict[str, Any]:
             bucket["unrealized_pl"] += opt["unrealized_pl"]
         acct["options_by_underlying"] = {k: v for k, v in grouped.items()}
 
-        # Money-weighted return — drives the dashboard's annualized-return
-        # subtitle when TWR is absent (which is always, for Flex Web Service).
+        # Retain the raw estimates for diagnostics. The dashboard also checks
+        # flows_complete before using results that depend on the cash ledger.
         start_d = _parse_date(acct.get("_from_date", ""))
         end_d = _parse_date(acct.get("_to_date", ""))
         statement_days = (end_d - start_d).days if (start_d and end_d) else None
-        returns = compute_account_returns(
-            deposits_withdrawals=acct["_cash_flows"],
-            starting_nav=acct.get("_starting_cash", 0.0),
-            starting_date=start_d,
-            ending_nav=acct["nav"].get("total", 0.0),
-            ending_date=end_d,
-            statement_days=statement_days,
-        )
+        if starting_nav is not None and acct["data_quality"]["nav_present"]:
+            returns = compute_account_returns(
+                deposits_withdrawals=acct["_cash_flows"],
+                starting_nav=starting_nav,
+                starting_date=start_d,
+                ending_nav=acct["nav"].get("total", 0.0),
+                ending_date=end_d,
+                statement_days=statement_days,
+            )
+        else:
+            returns = {"irr_annualized": None, "money_multiplier": None, "method": None}
         acct["nav"]["irr_annualized"] = returns["irr_annualized"]
         acct["nav"]["money_multiplier"] = returns["money_multiplier"]
         acct["nav"]["return_method"] = returns["method"]
@@ -923,7 +979,7 @@ def parse_ibkr_flex_csv(content: str) -> dict[str, Any]:
         # and would blow up json.dump if it ever survived to the writer.
         for k in ("_cash_flows", "_cf_ids", "_cf_synth_seq",
                   "_div_cash", "_div_sof", "_div_ids", "_div_synth_seq",
-                  "_sof_seen", "_nav_date", "_nav_rows", "_starting_cash",
+                  "_sof_seen", "_nav_date", "_nav_rows",
                   "_from_date", "_to_date"):
             acct.pop(k, None)
 
