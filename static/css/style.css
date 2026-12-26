@@ -292,6 +292,10 @@ ul.rank .sym { font-weight: 600; }
   color: #0a0c12; font-weight: 600;
 }
 
+/* Accounts on the left, page tabs on the right; they wrap on a phone. */
+.switch-row { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.switch-row > #account-switcher:not([hidden]) { flex: 1 1 auto; }
+
 .seg-toggle { display: inline-flex; gap: 4px; background: var(--panel-2); padding: 4px; border-radius: 10px; }
 .seg-toggle button {
   border: none; background: transparent; color: var(--text-dim);

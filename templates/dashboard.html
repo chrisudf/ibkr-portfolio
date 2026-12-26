@@ -51,7 +51,15 @@
     </section>
 
     <section class="dashboard" id="dashboard" hidden>
-      <div class="account-switcher" id="account-switcher" hidden></div>
+      <div class="switch-row">
+        <div class="account-switcher" id="account-switcher" hidden></div>
+        <div class="account-switcher" id="tab-switcher" role="group" aria-label="切换页面">
+          <button type="button" data-tab="main" class="active" aria-pressed="true">总览</button>
+          <button type="button" data-tab="extra" aria-pressed="false">分红 · 盈亏 · 13F</button>
+        </div>
+      </div>
+
+      <div id="tab-main">
 
       <!-- KPI Cards -->
       <div class="kpi-grid">
@@ -397,7 +405,10 @@
         <div class="margin-foot">只列卖出（空头）合约，按到期所在周分组。ITM 按报表当天的正股收盘价判定
           （只有期权的标的用「Delta 敞口」从 Yahoo 取的收盘价），取不到价的合约计入「价?」。权利金负债 = 平仓需付的当前市值；卖put名义 = 全部被行权需接货的资金。</div>
       </section>
+      </div>
 
+      <!-- Looked at now and then, not daily: behind their own tab. -->
+      <div id="tab-extra" hidden>
       <!-- Dividends -->
       <section class="panel" id="dividends-panel" hidden>
         <div class="panel-head">
@@ -454,26 +465,6 @@
         </div>
       </section>
 
-      <!-- 13F superinvestor overlay -->
-      <section class="panel" id="f13-panel">
-        <div class="panel-head">
-          <h2>13F 对照</h2>
-          <div class="seg-toggle" id="f13-mode">
-            <button data-mode="holdings" class="active">你的持仓</button>
-            <button data-mode="gaps">机构在买 · 你没有</button>
-            <button data-mode="exits">机构在清 · 你持有</button>
-          </div>
-        </div>
-        <div class="panel-note" id="f13-note" style="margin-bottom:12px"></div>
-        <div class="table-wrap">
-          <table class="holdings">
-            <thead id="f13-head"></thead>
-            <tbody id="f13-body"></tbody>
-          </table>
-        </div>
-        <div class="margin-foot" id="f13-foot"></div>
-      </section>
-
       <!-- Realized perf -->
       <section class="panel">
         <div class="panel-head">
@@ -497,6 +488,27 @@
           </div>
         </div>
       </section>
+
+      <!-- 13F superinvestor overlay -->
+      <section class="panel" id="f13-panel">
+        <div class="panel-head">
+          <h2>13F 对照</h2>
+          <div class="seg-toggle" id="f13-mode">
+            <button data-mode="holdings" class="active">你的持仓</button>
+            <button data-mode="gaps">机构在买 · 你没有</button>
+            <button data-mode="exits">机构在清 · 你持有</button>
+          </div>
+        </div>
+        <div class="panel-note" id="f13-note" style="margin-bottom:12px"></div>
+        <div class="table-wrap">
+          <table class="holdings">
+            <thead id="f13-head"></thead>
+            <tbody id="f13-body"></tbody>
+          </table>
+        </div>
+        <div class="margin-foot" id="f13-foot"></div>
+      </section>
+      </div>
     </section>
   </main>
 
