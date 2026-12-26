@@ -152,6 +152,10 @@ def _import_issue(data: dict, current: dict | None) -> str:
             raise ValueError
     except (TypeError, ValueError):
         return "无法确认报表截止日"
+    # A mistyped year would make every later statement look "older" and be
+    # refused. One day of slack covers a server clock behind the market's.
+    if date.fromisoformat(day) > date.today() + timedelta(days=1):
+        return f"报表截止日 {day} 在未来，请核对"
     if current:
         previous = _as_of_date(current)
         if previous and day < previous:

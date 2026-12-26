@@ -90,6 +90,17 @@ def test_resumed_flex_validates_before_writing(client, monkeypatch, tmp_path):
     assert service._load_all_accounts()[A]["options"][0]["quantity"] == -2
 
 
+def test_future_date_is_refused_so_it_cannot_block_later_syncs(client):
+    assert upload(client, FULL.replace("20261124", "20991124")).status_code == 409
+    assert upload(client, FULL).status_code == 200
+
+
+def test_enter_in_the_pdf_dialog_confirms_instead_of_cancelling(client):
+    form = client.get("/").get_data(as_text=True).split('id="pdf-review"')[1].split("</form>")[0]
+    submits = [b for b in form.split("<button")[1:] if 'type="button"' not in b]
+    assert len(submits) == 1 and 'value="save"' in submits[0]
+
+
 def test_concurrent_uploads_keep_newest(client, tmp_path):
     def save(day):
         return service._save_accounts(parse_ibkr_auto(FULL.replace("20261124", f"202611{day}")))
