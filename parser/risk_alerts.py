@@ -142,8 +142,7 @@ def parse_expiry(s: Any) -> date | None:
     try:
         return date(2000 + int(m.group(3)), mon, int(m.group(1)))
     except ValueError:
-        # JS Date.UTC rolls 31FEB over into March; a statement never prints
-        # one, and "unparseable" is the honest reading here.
+        # Keep invalid dates in the same undated bucket as the dashboard.
         return None
 
 
@@ -457,8 +456,10 @@ def risk_verdict(judge: dict, dd: dict | None, pm: dict | None,
     breaker = risk_breaker(dd, cfg)
     cash_short = len([w for w in cash_weeks or [] if w["over"]])
     pm_level = pm["level"] if pm else "ok"
-    put_stops = len([p for p in stops["putHits"] if p["level"] == "red"]) if stops else 0
-    put_warns = len(stops["putHits"]) - put_stops if stops else 0
+    # Contracts, not rows: one row can be several, and the texts say 张.
+    hits = stops["putHits"] if stops else []
+    put_stops = sum(p["qty"] for p in hits if p["level"] == "red")
+    put_warns = sum(p["qty"] for p in hits if p["level"] == "amber")
     stock_drops = len(stops["stockHits"]) if stops else 0
     noncore_over = len([n for n in judge["noncore"] if n["over"]])
     red = breaker or crossed or noncore_over or pm_level == "red" or cash_short or put_stops
@@ -488,9 +489,9 @@ def risk_brief(v: dict, cfg: dict) -> str:
     if v["cashShort"]:
         parts.append(f"{v['cashShort']} 周现金不够")
     if v["putStops"]:
-        parts.append(f"{v['putStops']} 张 put 到止损线")
+        parts.append(f"{v['putStops']:g} 张 put 到止损线")
     if v["putWarns"]:
-        parts.append(f"{v['putWarns']} 张 put 到预警线")
+        parts.append(f"{v['putWarns']:g} 张 put 到预警线")
     if v["stockDrops"]:
         parts.append(f"{v['stockDrops']} 只正股跌 ≥ {fmt_pct(cfg['stock_drop_warn'], 0)}")
     return " · ".join(parts) if parts else "线内"

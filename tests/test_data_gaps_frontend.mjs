@@ -33,6 +33,7 @@ function page(accounts, selected, closes = {}, kind = "margin") {
     text: id => elements[id].innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
     prices: id => ctx.buildPriceBook(accounts, id),
     delta: () => ctx.computeDeltaView(),
+    expiryTs: s => ctx.parseExpiryTs(s),
   };
 }
 
@@ -131,4 +132,10 @@ test("持仓与净值缺失时只停对应判断，独立回撤和止损仍报�
   a.data_quality = { nav_present: true };
   a.nav_history = history.slice(0, 2);
   assert.match(page({ [A]: a }, A).text("risk-summary"), /净值历史不足，回撤未判/);
+});
+
+test("不存在的到期日算未识别，不顺延到下个月", () => {
+  const p = page({ [A]: acct(A) }, A);
+  assert.equal(p.expiryTs("31FEB27"), null);
+  assert.equal(p.expiryTs("26FEB27"), Date.UTC(2027, 1, 26));
 });

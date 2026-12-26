@@ -1484,7 +1484,9 @@ function parseExpiryTs(s) {
   if (!m) return null;
   const mon = _EXPIRY_MON[m[2]];
   if (!mon) return null;
-  return Date.UTC(2000 + Number(m[3]), mon - 1, Number(m[1]));
+  // Date.UTC rolls 31FEB over into March: that is not an expiry date.
+  const stamp = Date.UTC(2000 + Number(m[3]), mon - 1, Number(m[1]));
+  return new Date(stamp).getUTCDate() === Number(m[1]) ? stamp : null;
 }
 
 const DAY_MS = 86400000;

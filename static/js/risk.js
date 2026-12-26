@@ -466,8 +466,11 @@ function riskVerdict(judge, dd, pm, cashWeeks, cfg, stops) {
   const breaker = riskBreaker(dd, cfg);
   const cashShort = (cashWeeks || []).filter(w => w.over).length;
   const pmLevel = pm ? pm.level : "ok";
-  const putStops = stops ? stops.putHits.filter(p => p.level === "red").length : 0;
-  const putWarns = stops ? stops.putHits.length - putStops : 0;
+  // Contracts, not rows: one row can be several, and the texts say 张.
+  const contractsAt = (lvl) => (stops ? stops.putHits : [])
+    .reduce((n, p) => p.level === lvl ? n + p.qty : n, 0);
+  const putStops = contractsAt("red");
+  const putWarns = contractsAt("amber");
   const stockDrops = stops ? stops.stockHits.length : 0;
   const noncoreOver = judge.noncore.filter(n => n.over).length;
   return {
