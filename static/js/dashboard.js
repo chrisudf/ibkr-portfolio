@@ -793,7 +793,7 @@ function render(data) {
   // the panels below; they then judge on capital alone, as before.
   currentDataRef._delta = typeof computeDeltaView === "function" ? computeDeltaView() : null;
 
-  if (!page || page === "holdings") {
+  if (!page || page === "overview") {
     // Treemap (tiles carry the core-holding ring / over-under badge)
     drawPanel("map-panel", () => renderTreemap(stocks));
 
@@ -840,7 +840,7 @@ function render(data) {
   // Delta exposure (static/js/delta.js), after the gate for the same reason.
   // Closes for names held only through options arrive async from
   // /api/underlying-closes; the panel re-renders itself when they land.
-  if (!page || page === "holdings") drawPanel("delta-panel", () => renderDeltaExposure());
+  if (!page || page === "overview") drawPanel("delta-panel", () => renderDeltaExposure());
   if (page) updateJumpLinks();
 }
 
@@ -2365,7 +2365,7 @@ function renderTreemap(stocks) {
     return;
   }
   if (typeof d3 === "undefined") {
-    if (currentDataRef.page === "holdings" && requestMapLibrary()) {
+    if (currentDataRef.page === "overview" && requestMapLibrary()) {
       el.textContent = "正在加载持仓地图…";
     } else {
       el.textContent = "持仓地图加载失败，可查看下方持仓明细。";

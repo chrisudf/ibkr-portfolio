@@ -25,6 +25,8 @@ a:hover, .text-link:hover { color: white; }
 .view-head h1 { font-size: 20px; margin: 0; }
 #pos-btn { margin-left: auto; }
 .panel { scroll-margin-top: 76px; box-shadow: none; }
+.page-part { scroll-margin-top: 76px; margin-top: 36px; }
+#overview { scroll-margin-top: 200px; }
 .panel-head { gap: 10px; flex-wrap: wrap; }
 
 /* Summary: a single balance sheet with a smaller asset breakdown. */

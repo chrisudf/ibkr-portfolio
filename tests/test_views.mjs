@@ -9,9 +9,9 @@ function page() {
     textContent: "", innerHTML: "", classList: { toggle() {} },
     appendChild() {}, addEventListener() {}, querySelectorAll() { return []; }, scrollIntoView() { this.scrolled = true; },
   };
-  const pages = ["overview", "holdings", "risk", "review", "research"];
+  const pages = ["overview", "review", "research"];
   const views = pages.map(page => ({
-    dataset: { page }, contains: n => page === "risk" && n === el("expiry-panel"),
+    dataset: { page }, contains: n => page === "overview" && [el("expiry-panel"), el("holdings")].includes(n),
     getAttribute: () => page,
   }));
   const nav = pages.map(p => ({ hash: "#" + p,
@@ -33,6 +33,13 @@ function page() {
   ref.positionSettings = { symbols: {} };
   ref.riskSettings = { accounts: { A: { label: "A户", kind: "cash" }, C: { label: "<丙>", kind: "cash" } } };
   ctx.renderStaleBanner = () => {};
+  // The holdings tables share the overview page but are not under test here,
+  // and the stub nodes above cannot carry them.
+  ctx.drawn = [];
+  for (const name of ["renderTreemap", "renderCorePositions", "renderAllocation", "renderHoldings",
+                      "renderOptions", "renderDeltaExposure"]) {
+    ctx[name] = () => { ctx.drawn.push(name); };
+  }
   ctx.switchPage();
   const load = async body => {
     ctx.fetch = async () => ({ ok: true, json: async () => body });
@@ -102,7 +109,7 @@ test("首次深链待数据加载后定位到期日历，未知路由回到总�
   const { ctx, el, nav, views, ref, load } = page();
   ctx.location.hash = "#expiry-panel";
   ctx.switchPage();
-  assert.equal(ref.page, "risk");
+  assert.equal(ref.page, "overview");
   assert.equal(el("expiry-panel").scrolled, undefined);
   const data = payload();
   data.accounts.A.options.push({ underlying: "ABC", right: "P", strike: 10, expiry: "15JAN27",
@@ -111,6 +118,15 @@ test("首次深链待数据加载后定位到期日历，未知路由回到总�
   await load(data);
   assert.equal(el("expiry-panel").scrolled, true);
   assert.match(el("home-expiry").innerHTML, /\$200/);
+  ctx.location.hash = "#review";
+  ctx.switchPage();
+  assert.equal(ref.page, "review");
+  ctx.drawn.length = 0;
+  ctx.location.hash = "#holdings";
+  ctx.switchPage();
+  assert.equal(ref.page, "overview");
+  assert.equal(el("holdings").scrolled, true);
+  assert.equal(ctx.drawn.length, 6);   // holdings are drawn as part of the overview
   ctx.location.hash = "#unknown";
   ctx.switchPage();
   assert.equal(ref.page, "overview");

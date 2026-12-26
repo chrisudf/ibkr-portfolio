@@ -11,8 +11,12 @@ function scrollToPendingPanel() {
 function switchPage() {
   const key = location.hash.slice(1);
   const views = [...document.querySelectorAll(".workspace-view")];
-  const panel = key.endsWith("-panel") ? $(key) : null;
-  const view = views.find(v => v.dataset.page === key || (panel && v.contains(panel))) || views[0];
+  // A hash names a page, or something inside one (#holdings, #expiry-panel).
+  const target = key ? $(key) : null;
+  const named = views.find(v => v.dataset.page === key);
+  const holder = !named && target ? views.find(v => v.contains(target)) : null;
+  const view = named || holder || views[0];
+  const panel = holder ? target : null;
   const page = view.dataset.page;
   views.forEach(v => { v.hidden = v !== view; });
   document.querySelectorAll("#page-nav a").forEach(a => {
@@ -211,7 +215,7 @@ function requestMapLibrary() {
 }
 
 function redrawVisibleMap() {
-  if (currentDataRef.page === "holdings" && currentDataRef.data) {
+  if (currentDataRef.page === "overview" && currentDataRef.data) {
     drawPanel("map-panel", () => renderTreemap(currentDataRef.data.stocks.filter(s => !CASH_EQUIVALENTS.has(s.symbol))));
   }
 }

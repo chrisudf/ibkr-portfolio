@@ -65,8 +65,6 @@
     <section class="dashboard" id="dashboard" hidden>
       <nav id="page-nav" aria-label="投资组合">
         <a href="#overview">总览</a>
-        <a href="#holdings">持仓</a>
-        <a href="#risk">风险与到期</a>
         <a href="#review">复盘</a>
         <a href="#research">研究</a>
       </nav>
@@ -74,7 +72,7 @@
         <div class="account-switcher" id="account-switcher" role="group" aria-label="切换账户" hidden></div>
       </div>
 
-      <section class="workspace-view" data-page="overview" aria-label="总览">
+      <section class="workspace-view" id="overview" data-page="overview" aria-label="总览">
         <div class="summary-sheet">
           <div class="summary-top">
         <div class="kpi" data-tone="primary">
@@ -129,9 +127,9 @@
             <div id="home-coverage"></div>
           </section>
         </div>
-      </section>
 
-      <section class="workspace-view" data-page="holdings" aria-label="持仓" hidden>
+      <!-- Parts of the overview, not pages: #holdings and #risk scroll here. -->
+      <section class="page-part" id="holdings" aria-label="持仓">
         <div class="view-head"><h1>持仓</h1><div class="jump-links"><a href="#stocks-panel">股票明细</a><a href="#options-panel">期权明细</a><a href="#delta-panel">Delta 敞口</a></div>      <button id="pos-btn" class="ghost-btn" type="button" disabled title="读取持仓规则中…">
         <span>◎</span><span>核心持仓</span>
       </button></div>
@@ -192,7 +190,7 @@
           （不报超上限）。<b>核心持仓</b>不参与区间判定（只决定风险闸门的非核心线算不算这只），在这里只是热力图上的白圈和这张表「按状态」排序时的优先级 ——
           下限既然是填出来的，再拿一个勾选框把它关掉只会让人填了数字却等不到提醒。
           排序：点「状态」或「占总资产」表头，再点一次反向。默认按状态，超上限、欠配排在前面；选哪种记在当前浏览器。
-          规则在「持仓」页的「核心持仓」里改，存在服务器上（<code>uploads/.position_settings.json</code>）。</div>
+          规则在「持仓」标题右边的「核心持仓」里改，存在服务器上（<code>uploads/.position_settings.json</code>）。</div>
         </details>
       </section>
 
@@ -317,7 +315,7 @@
       </section>
       </section>
 
-      <section class="workspace-view" data-page="risk" aria-label="风险与到期" hidden>
+      <section class="page-part" id="risk" aria-label="风险与到期">
         <div class="view-head"><h1>风险与到期</h1><div class="jump-links"><a href="#profit-panel">止盈提醒</a><a href="#expiry-panel">到期日历</a></div></div>
       <section class="panel" id="risk-panel" hidden>
         <div class="panel-head">
@@ -401,6 +399,8 @@
           现金覆盖按户独立计算，显示当周及累计名义相对现金和等价物的比例。日期未知的合约另列，无法判断其先后顺序。ITM 按报表当天的正股收盘价判定
           （只有期权的标的用「Delta 敞口」从 Yahoo 取的收盘价），取不到价的合约计入「价?」。权利金负债 = 平仓需付的当前市值；卖put名义 = 全部被行权需接货的资金。</div>
       </section>
+      </section>
+
       </section>
 
       <section class="workspace-view" data-page="review" aria-label="复盘" hidden>
