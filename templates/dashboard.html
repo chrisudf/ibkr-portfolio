@@ -50,7 +50,8 @@
       <label>报表截止日<input id="pdf-date" type="date" required></label>
       <p class="muted">请与原报表核对。确认后会更新这个账户的持仓。若金额或持仓数量有误，请取消并改用 CSV。</p>
       <div class="actions">
-        <button class="refresh" value="cancel" formnovalidate>取消</button>
+        <!-- type=button: Enter in a field submits the first submit button. -->
+        <button class="refresh" type="button" onclick="this.closest('dialog').close()">取消</button>
         <button class="upload" value="save">确认导入</button>
       </div>
     </form>
