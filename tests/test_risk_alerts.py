@@ -324,7 +324,8 @@ def test_put_at_warning_and_stop_inclusive():
                          put("COHR", "27NOV26", 220, -1, 10.00, 30.00),   # exactly 3×
                          put("NVDA", "18DEC26", 150, -1, 5.00, 9.99)])    # just under 2×
     acct = items(data, {"thresholds": {"single_put_nav_max": 9, "put_nav_max": 9}})
-    assert acct["level"] == "red" and acct["brief"] == "1 张 put 到止损线 · 1 张 put 到预警线"
+    assert acct["level"] == "red" and acct["brief"] == (
+        "1 组，共 1 张 put 到止损线 · 1 组，共 2 张 put 到预警线")
     assert [(i["key"], i["tone"]) for i in acct["items"]] == [
         ("put:red:COHR:27NOV26:220", "red"), ("put:amber:SOXL:18DEC26:80", "amber")]
     assert acct["items"][0]["text"] == "COHR 11/27 220P 平仓价是权利金的 3.0 倍（止损线 3.0 倍）"

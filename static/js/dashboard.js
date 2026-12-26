@@ -536,12 +536,13 @@ function renderAccountSwitcher() {
   const ids = Object.keys(accounts).sort();
   // Individual accounts first; "总账户" merge view as the trailing option.
   el.innerHTML = `<span class="label">账号</span>`
-    + ids.map(id => `<button data-acct="${id}">${maskAccountId(id)}</button>`).join("")
+    + ids.map(id => `<button data-acct="${esc(id)}">${esc(displayOwner(id))}</button>`).join("")
     + `<button data-acct="ALL">总账户</button>`;
   el.querySelectorAll("button").forEach(btn => {
     if (btn.dataset.acct === currentDataRef.selected) btn.classList.add("active");
     btn.addEventListener("click", () => {
       currentDataRef.selected = btn.dataset.acct;
+      try { localStorage.setItem("ibkr.selected", btn.dataset.acct); } catch {}
       el.querySelectorAll("button").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
       renderSelected();
@@ -557,10 +558,14 @@ function renderSelected() {
   render(data);
 }
 
+let portfolioRequest = 0;
 async function loadPortfolio() {
-  const res = await fetch("/api/portfolio");
+  const request = ++portfolioRequest;
+  const res = await fetch("/api/portfolio", { cache: "no-store" });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const payload = await res.json();
+  // A slower, older response must not repaint over a newer one.
+  if (request !== portfolioRequest) return;
   if (payload.empty) {
     $("empty").hidden = false;
     $("dashboard").hidden = true;
@@ -581,17 +586,62 @@ async function loadPortfolio() {
   currentDataRef.targetProgress = payload.target_progress ?? null;
   currentDataRef._universe = null;    // memoized symbol list is now stale
   // Default to the alphabetically-first account (puts U17xxxx ahead of U22xxxx)
-  // rather than the merged view — most viewing happens per-account.
-  if (!currentDataRef.selected || (currentDataRef.selected !== "ALL" && !accounts[currentDataRef.selected])) {
-    const ids = Object.keys(accounts).sort();
+  // rather than the merged view — most viewing happens per-account. The last
+  // choice made in this browser wins while that account still exists.
+  if (!currentDataRef.selected) {
+    try { currentDataRef.selected = localStorage.getItem("ibkr.selected"); } catch {}
+  }
+  const ids = Object.keys(accounts).sort();
+  // A remembered 总账户 has no button to leave it by once one account is left.
+  const known = currentDataRef.selected === "ALL" ? ids.length > 1 : !!accounts[currentDataRef.selected];
+  if (!known) {
     currentDataRef.selected = ids[0];
   }
   renderAccountSwitcher();
   renderSelected();
+  if (typeof scrollToPendingPanel === "function") scrollToPendingPanel();
+}
+
+// Keep per-panel failure notices outside the failed node. Never leave a prior
+// account's figures visible after a partial render, and retry on the next pass.
+function drawPanel(id, renderPanel) {
+  const panel = $(id);
+  const notice = $(id + "-failure");
+  try {
+    renderPanel();
+    panel?.classList?.remove?.("panel-failed");
+    notice?.remove?.();
+  } catch (error) {
+    if (!panel?.before) throw error;
+    console.warn("Panel unavailable", id, error);
+    panel.classList.add("panel-failed");
+    if (!notice) {
+      const message = document.createElement("p");
+      message.className = "panel-failure";
+      message.id = id + "-failure";
+      const name = panel.querySelector("h2")?.textContent.trim() || "图表";
+      message.textContent = name + " 暂时无法显示，请刷新重试。";
+      panel.before(message);
+    }
+    if (id === "risk-panel") {
+      $("home-risk").textContent = "风险与止盈未判，请刷新重试。";
+      $("profit-panel").hidden = true;
+      $("home-coverage").textContent = "现金覆盖未判";
+    }
+    if (id === "expiry-panel") $("home-expiry").textContent = "到期日历未能加载";
+  }
+}
+
+// Account names come from the risk settings file (label per account). Without
+// one the masked id stands alone.
+function displayOwner(id) {
+  const label = currentDataRef.riskSettings?.accounts?.[id]?.label;
+  return label ? `${label} ${maskAccountId(id)}` : maskAccountId(id);
 }
 
 function render(data) {
   const { nav, options, performance, account, statement } = data;
+  const page = currentDataRef.page;
   // Split stocks into real positions vs cash equivalents
   const cashEqHoldings = data.stocks.filter(s => CASH_EQUIVALENTS.has(s.symbol));
   const stocks = data.stocks.filter(s => !CASH_EQUIVALENTS.has(s.symbol));
@@ -603,7 +653,7 @@ function render(data) {
 
   // Account line — show masked account + period, hide name
   const acct = account.Account || "";
-  const masked = acct === "ALL" ? "总账户" : maskAccountId(acct);
+  const masked = acct === "ALL" ? "总账户" : displayOwner(acct);
   const period = statement.Period || "";
   // Auto-sync heartbeat next to the account id — "is the unattended sync
   // alive" should be answerable at a glance, not by ssh-ing into the box.
@@ -660,7 +710,7 @@ function render(data) {
     twrEl.title = `${scopeHint} · 报表期间 ${period || "—"}`;
     twrEl.hidden = false;
   } else if (mm && Number.isFinite(mm.annualized)) {
-    twrEl.textContent = `年化回报率 ${fmtPct(mm.annualized, 1)}${suffix}`;
+    twrEl.textContent = `近似年化回报率 ${fmtPct(mm.annualized, 1)}${suffix}`;
     twrEl.title = `${scopeHint} · `
       + `期间净入金 ${fmtMoney(mm.gross_in)} · 净收益 ${fmtMoney(mm.net_gain)} · ${mm.days} 天`;
     twrEl.hidden = false;
@@ -719,15 +769,21 @@ function render(data) {
     ytdCard.title = `${ytd.baseDate} 净值 ${fmtMoney(ytd.baseNav)} → ${ytd.lastDate}，`
       + `扣除期间出入金 ${fmtMoney(ytd.netFlow)}`
       + (ytd.partial ? "（今年才开始有净值，从首个注资日起算）" : "")
-      + (ytd.staleUntil ? `。两户数据日期不一致（较新的到 ${ytd.staleUntil}），`
-        + `总账户按两户共同的最后一天 ${ytd.lastDate} 算` : "");
+      + (ytd.staleUntil ? `。账户数据日期不一致（较新的到 ${ytd.staleUntil}），`
+        + `总账户按纳入账户共同的最后一天 ${ytd.lastDate} 算` : "");
   }
 
-  // NAV history (equity curve + drawdown/vol stats)
-  renderNavHistory(data);
+  if (page === "overview") {
+    drawPanel("nav-preview", () => renderNavPreview(data));
+    renderValuation(data);
+  }
+  if (!page || page === "review") {
+    // NAV history (equity curve + drawdown/vol stats)
+    drawPanel("nav-history-panel", () => renderNavHistory(data));
 
-  // Weekly recap (per-underlying movers vs the ~7-day-old snapshot)
-  renderWeekly(data, currentDataRef.allAccounts, currentDataRef.selected);
+    // Weekly recap (per-underlying movers vs the ~7-day-old snapshot)
+    drawPanel("weekly-panel", () => renderWeekly(data, currentDataRef.allAccounts, currentDataRef.selected));
+  }
 
   // Position rules are judged against THIS view — recompute before the
   // treemap reads it per tile.
@@ -737,53 +793,55 @@ function render(data) {
   // the panels below; they then judge on capital alone, as before.
   currentDataRef._delta = typeof computeDeltaView === "function" ? computeDeltaView() : null;
 
-  // Treemap (tiles carry the core-holding ring / over-under badge)
-  renderTreemap(stocks);
+  if (!page || page === "holdings") {
+    // Treemap (tiles carry the core-holding ring / over-under badge)
+    drawPanel("map-panel", () => renderTreemap(stocks));
 
-  // Core holdings vs their bands — the badge legend, and the only place an
-  // underlying with no stock leg (long options only) can show up.
-  renderCorePositions(masked);
+    // Core holdings vs their bands — the badge legend, and the only place an
+    // underlying with no stock leg (long options only) can show up.
+    drawPanel("core-panel", () => renderCorePositions(masked));
 
-  // Allocation bar — position view: cash, stock, long options (MV)
-  // Short options excluded (their premium is already in cash); shown as a footnote.
-  const longOptMV = options.filter(o => o.value > 0).reduce((s, o) => s + o.value, 0);
-  const shortOptMV = options.filter(o => o.value < 0).reduce((s, o) => s + Math.abs(o.value), 0);
-  renderAllocation({ cash: adjCash, stock: adjStock, longOptions: longOptMV, shortOptionsNote: shortOptMV }, totalNav);
+    // Allocation bar — position view: cash, stock, long options (MV)
+    // Short options excluded (their premium is already in cash); shown as a footnote.
+    const longOptMV = options.filter(o => o.value > 0).reduce((s, o) => s + o.value, 0);
+    const shortOptMV = options.filter(o => o.value < 0).reduce((s, o) => s + Math.abs(o.value), 0);
+    drawPanel("allocation-panel", () => renderAllocation({ cash: adjCash, stock: adjStock, longOptions: longOptMV, shortOptionsNote: shortOptMV }, totalNav));
 
-  // Cluster exposure (mapping loads async from static/clusters.json; the
-  // panel re-renders once it arrives)
-  renderClusters(data, currentDataRef.clusters);
+    // Cluster exposure (mapping loads async from static/clusters.json; the
+    // panel re-renders once it arrives)
+    drawPanel("cluster-panel", () => renderClusters(data, currentDataRef.clusters));
 
-  // Holdings — show all positions including cash equivalents (tagged)
-  renderHoldings(data.stocks);
+    // Holdings — show all positions including cash equivalents (tagged)
+    drawPanel("stocks-panel", () => renderHoldings(data.stocks));
 
-  // Options
-  renderOptions(options);
+    // Options
+    drawPanel("options-panel", () => renderOptions(options));
+  }
 
   // Expiry calendar (short options by expiry week)
-  renderExpiries(data, currentDataRef.allAccounts);
+  drawPanel("expiry-panel", () => renderExpiries(data, currentDataRef.allAccounts));
 
-  // Dividends
-  renderDividends(data);
+  if (!page || page === "review") {
+    // Dividends
+    drawPanel("dividends-panel", () => renderDividends(data));
 
-  // Realized rankings
-  renderRankings(performance.by_symbol);
+    // Realized rankings
+    drawPanel("ranking-panel", () => renderRankings(performance.by_symbol));
+  }
 
-  // 13F overlay (cache loads async from /api/superinvestors; the panel
-  // re-renders once it arrives, same pattern as clusters.json)
-  renderSuperinvestors();
+  if (page === "research") drawPanel("f13-panel", () => showResearch());
+  else if (!page) renderSuperinvestors();
 
-  // Risk gate (static/js/risk.js). Follows the tab like the panels above, but
+  // Risk gate and home summary follow the active account selection, but
   // reads allAccounts rather than `data`: 总账户 lays the accounts side by
   // side, which the merged book alone cannot.
-  // Called last on purpose: it sits at the top of the page, but a throw in it
-  // must not cost any panel rendered before it.
-  renderRiskGate();
+  drawPanel("risk-panel", () => renderRiskGate());
 
   // Delta exposure (static/js/delta.js), after the gate for the same reason.
   // Closes for names held only through options arrive async from
   // /api/underlying-closes; the panel re-renders itself when they land.
-  renderDeltaExposure();
+  if (!page || page === "holdings") drawPanel("delta-panel", () => renderDeltaExposure());
+  if (page) updateJumpLinks();
 }
 
 /* ---------------------------------------------------------------------------
@@ -1484,7 +1542,8 @@ function parseExpiryTs(s) {
   if (!m) return null;
   const mon = _EXPIRY_MON[m[2]];
   if (!mon) return null;
-  return Date.UTC(2000 + Number(m[3]), mon - 1, Number(m[1]));
+  const stamp = Date.UTC(2000 + Number(m[3]), mon - 1, Number(m[1]));
+  return new Date(stamp).getUTCDate() === Number(m[1]) ? stamp : null;
 }
 
 const DAY_MS = 86400000;
@@ -1559,10 +1618,11 @@ function renderExpiries(data, accounts) {
     const book = buildPriceBook(accounts, id);
     const options = merged ? accounts[id].options : data.options;
     return (options || []).map(o => ({
-      ...o, _expiryOwner: merged ? maskAccountId(id) : "", _spot: book[o.underlying],
+      ...o, _expiryOwner: merged ? displayOwner(id) : "", _spot: book[o.underlying],
     }));
   });
   const weeks = groupExpiries(options, o => o._spot, Date.now());
+  if (typeof updateHomeExpiries === "function") updateHomeExpiries(weeks, data);
   if (!weeks.length) { panel.hidden = true; return; }
   panel.hidden = false;
 
@@ -1581,7 +1641,9 @@ function renderExpiries(data, accounts) {
   };
   const tbody = $("expiry-body");
   tbody.innerHTML = "";
+  let cumulative = 0;
   for (const w of weeks) {
+    cumulative += w.putNotional;
     // "0" may only be printed when every contract in the week was actually
     // measured. With an unpriced contract present, 0 is not a finding — it is
     // a gap — and the deep-ITM ones are exactly the contracts that matter.
@@ -1605,6 +1667,8 @@ function renderExpiries(data, accounts) {
       <td class="num">${w.contracts}</td>
       <td class="num">${fmtMoney(w.premium, 0)}</td>
       <td class="num">${w.putNotional ? fmtMoney(w.putNotional, 0) : "—"}</td>
+      <td class="num">${Number.isFinite(w.weekStart) ? fmtMoney(cumulative) : "—"}</td>
+      <td class="week-coverage" data-week="${w.weekStart}"></td>
       <td class="num">${itmCell}</td>
     `;
     tbody.appendChild(tr);
@@ -2301,7 +2365,11 @@ function renderTreemap(stocks) {
     return;
   }
   if (typeof d3 === "undefined") {
-    el.textContent = "持仓地图加载失败，可查看下方持仓明细。";
+    if (currentDataRef.page === "holdings" && requestMapLibrary()) {
+      el.textContent = "正在加载持仓地图…";
+    } else {
+      el.textContent = "持仓地图加载失败，可查看下方持仓明细。";
+    }
     return;
   }
   const rect = el.getBoundingClientRect();
@@ -2349,10 +2417,10 @@ function renderTreemap(stocks) {
       // Tile too small for any text
       div.innerHTML = "";
     } else if (w < 70 || h < 60) {
-      div.innerHTML = `<div class="sym" style="font-size:${symSize}px">${d.symbol}</div>`;
+      div.innerHTML = `<div class="sym" style="font-size:${symSize}px">${esc(d.symbol)}</div>`;
     } else {
       div.innerHTML = `
-        <div class="sym" style="font-size:${symSize}px">${d.symbol}</div>
+        <div class="sym" style="font-size:${symSize}px">${esc(d.symbol)}</div>
         <div class="meta" style="font-size:${metaSize}px">${fmtMoney(d.value)}</div>
         <div class="pnl" style="font-size:${metaSize}px">${d.unrealized_pl >= 0 ? "+" : ""}${fmtMoney(d.unrealized_pl)}</div>`;
     }
@@ -2456,21 +2524,14 @@ function renderOptions(options) {
   panel.hidden = false;
   const tbody = $("options-body");
   tbody.innerHTML = "";
-  const MONTHS = { JAN:0,FEB:1,MAR:2,APR:3,MAY:4,JUN:5,JUL:6,AUG:7,SEP:8,OCT:9,NOV:10,DEC:11 };
-  const parseExpiry = (s) => {
-    const m = (s || "").match(/^(\d{1,2})([A-Z]{3})(\d{2})$/);
-    if (!m) return Infinity;
-    return new Date(2000 + parseInt(m[3]), MONTHS[m[2]] ?? 0, parseInt(m[1])).getTime();
-  };
-  const fmtExpiry = (ts) => {
-    if (!isFinite(ts)) return "—";
-    const d = new Date(ts);
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    return `${d.getFullYear()}/${mm}/${dd}`;
-  };
+  const ownerByLeg = new Map();
+  for (const [id, account] of Object.entries(currentDataRef.allAccounts || {})) {
+    for (const leg of account.options || []) ownerByLeg.set(leg, id);
+  }
+  const parseExpiry = value => parseExpiryTs(value) ?? Infinity;
+  const fmtExpiry = ts => Number.isFinite(ts) ? new Date(ts).toISOString().slice(0, 10) : "—";
   const enriched = options.map(o => ({
-    ...o,
+    ...o, _id: ownerByLeg.get(o),
     abs_value: Math.abs(o.value),
     abs_cost: Math.abs(o.cost_basis),
     abs_qty: Math.abs(o.quantity),
@@ -2487,22 +2548,16 @@ function renderOptions(options) {
     const isBuy = o.quantity > 0;
     const isCall = o.right === "C";
     const known = isCall || o.right === "P";
-    // Action: buy/sell × call/put
-    const actionLabel = (isBuy ? "买入" : "卖出") + (known ? (isCall ? "看涨" : "看跌") : "");
-    const actionClass = isBuy ? "tag-long" : "tag-short";
-    // Market bias: long call & short put = bullish; short call & long put = bearish
-    const isBullish = (isBuy && isCall) || (!isBuy && !isCall);
-    const biasLabel = !known ? "—" : isBullish ? "看多" : "看空";
-    const biasClass = !known ? "muted" : isBullish ? "tag-bull" : "tag-bear";
-    const rightTag = !known ? `<span class="tag amber">方向未识别</span>`
-      : isCall ? `<span class="tag tag-call">CALL</span>` : `<span class="tag tag-put">PUT</span>`;
+    const symbol = o.underlying || o.symbol || "—";
+    const legLabel = (isBuy ? "买入 " : "卖出 ") + o.abs_qty + " 张 " + symbol + " "
+      + (known ? (isCall ? "CALL" : "PUT") : "方向未识别");
+    const accountNote = currentDataRef.selected === "ALL" && o._id
+      ? `<small class="option-owner">${esc(displayOwner(o._id))}</small>` : "";
     // Premium cash-flow direction: buy = paid (付), sell = received (收)
     const flowTag = isBuy ? `<span class="tag tag-flow-out">付</span>` : `<span class="tag tag-flow-in">收</span>`;
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td><b>${esc(o.underlying || o.symbol || "—")}</b> ${rightTag}</td>
-      <td><span class="tag ${actionClass}">${actionLabel}</span></td>
-      <td><span class="tag ${biasClass}">${biasLabel}</span></td>
+      <td><b>${esc(legLabel)}</b>${accountNote}</td>
       <td class="num">${o.strike > 0 ? "$" + esc(o.strike) : '<span class="amber">未识别</span>'}</td>
       <td>${o.expiry_fmt}</td>
       <td class="num">${o.quantity}</td>
@@ -3368,7 +3423,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Cluster mapping — a static file the user edits by hand. 404/parse
   // failure just leaves the panel hidden; nothing else depends on it.
-  fetch("/static/clusters.json")
+  if (SHOW_CLUSTER_PANEL) fetch("/static/clusters.json")
     .then(r => (r.ok ? r.json() : null))
     .catch(() => null)
     .then(map => {
@@ -3413,7 +3468,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // across a switch would land you in a view sorted by a question you
       // asked of a different table.
       f13Sort = null;
-      renderSuperinvestors();
+      showResearch();
     });
   });
 
@@ -3430,10 +3485,6 @@ document.addEventListener("DOMContentLoaded", () => {
     renderSuperinvestors();
   });
 
-  // 13F cache: quarterly data, so it is fetched once per page load and never
-  // polled. A missing cache renders a fetch button rather than an error.
-  load13F();
-
   document.querySelectorAll("#rank-mode button").forEach(btn => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("#rank-mode button").forEach(b => b.classList.remove("active"));
@@ -3443,5 +3494,5 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  loadPortfolio();
+  loadPortfolio().catch(error => renderLoadError(error.message));
 });

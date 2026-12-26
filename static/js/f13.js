@@ -335,7 +335,7 @@ const F13_FOOT_BASE = `
   （Q2 2026 全在 2026-08-14），所以数据是<b>某一天跳变</b>，不是慢慢渗出来的。
   <br><b>这张表的三个硬边界</b>：①13F 是<b>季末快照</b>不是成交流水，季内开了又平的仓永远不出现；
   ②披露时已经滞后最多 45 天，到下一次截止前最多滞后 135 天；
-  ③<b>只报美股多头</b> —— 做空、期权义务、债券、非美上市全都没有。你账上 26 张卖方合约的风险，
+  ③<b>只报美股多头</b> —— 做空、期权义务、债券、非美上市全都没有。卖方合约的风险，
   这个数据源<b>结构上就看不到</b>，别拿它当风险对照。
   <br><b>两个方向指标故意不合并</b>：「净人头」按管理人数计（建仓/清仓算两票，加减算一票），
   「净股数」按股数计。两者相反时才是最有信息量的时候 —— Q2 2026 的 Alphabet 就是：
@@ -375,18 +375,35 @@ function poll13F() {
       renderSuperinvestors();
       return;
     }
-    await load13F();
-    showToast("ok", "13F 数据已更新", "", 3000);
+    if (await load13F()) showToast("ok", "13F 数据已更新", "", 3000);
+    else showToast("error", "读取 13F 缓存失败", "请在研究页重新读取", 6000);
   };
   setTimeout(tick, 1500);
 }
 
+function showResearch() {
+  if (currentDataRef.f13) return renderSuperinvestors();
+  if (!currentDataRef.loading13F) return load13F();
+}
+
 async function load13F() {
+  currentDataRef.loading13F = true;
+  $("f13-note").textContent = "读取 13F 缓存中…";
   try {
     const res = await fetch("/api/superinvestors");
     currentDataRef.f13 = res.ok ? await res.json() : null;
   } catch {
     currentDataRef.f13 = null;
+  } finally {
+    currentDataRef.loading13F = false;
+  }
+  if (!currentDataRef.f13) {
+    $("f13-note").textContent = "读取 13F 缓存失败";
+    $("f13-head").innerHTML = $("f13-foot").innerHTML = "";
+    $("f13-body").innerHTML = '<tr><td><button class="ghost-btn" id="f13-retry">重新读取</button></td></tr>';
+    $("f13-retry").onclick = showResearch;
+    return false;
   }
   renderSuperinvestors();
+  return true;
 }

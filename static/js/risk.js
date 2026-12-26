@@ -23,7 +23,7 @@
  *                               in two steps: at −10% no new short puts, at
  *                               −20% 只减不加 (shares and long options too)
  *   到期周 vs 现金               cash accounts only: each expiry week's
- *                               short-put notional against cash + BOXX
+ *                               short-put notional against cash + BOXX + SGOV
  *   卖 put 预警 / 止损           each short put on its own: what buying it
  *                               back costs against the premium it was sold
  *                               for — amber at 2× (the price doubled, a loss
@@ -287,7 +287,7 @@ function riskBreaker(dd, cfg) {
   return 0;
 }
 
-// Cash account: short-put notional by expiry week against cash + BOXX. The
+// Cash account: short-put notional by expiry week vs cash equivalents. The
 // running total is the harsher reading — shares put to you in one week still
 // hold the cash when the next week's puts come due, unless you sell them.
 function riskCashWeeks(options, priceBook, todayTs, cashLike) {
@@ -488,7 +488,7 @@ function riskScope(ids, selected) {
 }
 
 // One account's verdict in a few words, for the folded panel's single line.
-function riskBrief(v, cfg) {
+function riskBrief(v, cfg, counts) {
   const parts = [];
   if (v.breaker === 2) parts.push("只减不加");
   else if (v.breaker === 1) parts.push("停卖 put");
@@ -497,9 +497,9 @@ function riskBrief(v, cfg) {
   if (v.pmLevel === "red") parts.push("PM 线下");
   else if (v.pmLevel === "amber") parts.push("PM 缓冲薄");
   if (v.cashShort) parts.push(`${v.cashShort} 周现金不够`);
-  if (v.putStops) parts.push(`${v.putStops} 张 put 到止损线`);
-  if (v.putWarns) parts.push(`${v.putWarns} 张 put 到预警线`);
-  if (v.stockDrops) parts.push(`${v.stockDrops} 只正股跌 ≥ ${fmtPct(cfg.stock_drop_warn, 0)}`);
+  if (v.putStops) parts.push(`${counts?.red || v.putStops + " 张"} put 到止损线`);
+  if (v.putWarns) parts.push(`${counts?.amber || v.putWarns + " 张"} put 到预警线`);
+  if (v.stockDrops) parts.push(`${v.stockDrops} 只正股跌 ≥ ${+(cfg.stock_drop_warn * 100).toFixed(6)}%`);
   return parts.length ? parts.join(" · ") : "线内";
 }
 
@@ -550,12 +550,30 @@ function riskCoverage(accounts) {
   return { positions, flows, nav, gaps };
 }
 
+function riskPutCounts(stops) {
+  const label = level => {
+    const groups = stops.putHits.filter(p => p.level === level);
+    return `${groups.length} 组，共 ${groups.reduce((sum, p) => sum + p.qty, 0)} 张`;
+  };
+  return { red: label("red"), amber: label("amber") };
+}
+
+function riskSource(key) {
+  const thresholds = currentDataRef.riskSettings?.thresholds || {};
+  if (key === "put_close_warn" && (thresholds[key] ?? RISK_DEFAULTS[key]) >
+      (thresholds.put_close_stop ?? RISK_DEFAULTS.put_close_stop)) return "按止损线合并";
+  return thresholds[key] != null ? "自定义" : "默认";
+}
+
 function renderRiskGate() {
   const panel = $("risk-panel");
   const accounts = currentDataRef.allAccounts || {};
   const all = Object.keys(accounts).sort();
   panel.hidden = $("profit-panel").hidden = !all.length;
-  if (!all.length) return;
+  if (!all.length) {
+    if (typeof updateHomeRisk === "function") updateHomeRisk([], []);
+    return;
+  }
 
   const scope = riskScope(all, currentDataRef.selected);
   const ids = scope.ids;
@@ -592,10 +610,12 @@ function renderRiskGate() {
     const stops = riskUnderwater(holdings, cfg);
     const targets = riskTargets(holdings, id, plans, currentDataRef.targetProgress, levered);
     const verdict = riskVerdict(judge, dd, pm, weeks, cfg, stops);
-    const summary = verdict.level === "ok" && gaps.length ? [] : [riskBrief(verdict, cfg)];
+    const counts = riskPutCounts(stops);
+    const summary = verdict.level === "ok" && gaps.length ? [] : [riskBrief(verdict, cfg, counts)];
     if (gaps.length && verdict.level === "ok") verdict.level = "amber";
-    return { id, label: riskAccountLabel(id, cfg), kind, book: b, judge, dd, pm, weeks, stops,
-             targets, profits: riskProfits(holdings, cfg, targets.active), coverage,
+    const profits = riskProfits(holdings, cfg, targets.active);
+    return { id, label: riskAccountLabel(id, cfg), counts, cfg, kind, book: b, judge, dd, pm, weeks, stops,
+             targets, profits, coverage, ...riskProfitSummary(positions, targets, profits),
              verdict, brief: [...summary, ...gaps].join(" · ") };
   });
   if (scope.merged) {
@@ -616,16 +636,49 @@ function renderRiskGate() {
   const settingsError = currentDataRef.riskSettingsError;
   const unkinded = accountCols.filter(c => !c.kind).length;
   const coreNote = cfg.core ? "" : "核心持仓没读到，非核心线未判 · ";
+  const custom = Object.values(currentDataRef.riskSettings?.thresholds || {}).filter(v => v != null).length;
   $("risk-note").textContent = asOf + coreNote + (settingsError
     ? `设置读取失败（${settingsError}），按默认线显示，账户类型未知`
-    : unkinded
-      ? `${unkinded} 个账户未设类型 —— 在「设置」里标出组合保证金户 / 现金户`
-      : "线是默认值、未正式采纳，可在「设置」里改");
+    : (custom ? `${custom} 项自定义阈值` : "使用默认阈值")
+      + (unkinded ? ` · ${unkinded} 个账户未设类型，请在「设置」里标出` : ""));
 
+  renderRiskLegend(cfg);
   renderRiskVerdict(accountCols, cfg);
   renderProfitPanel(accountCols, cfg);
   renderRiskTable(cols, cfg);
   renderRiskCash(accountCols);
+  if (typeof updateHomeRisk === "function") {
+    updateHomeRisk(accountCols.map(c => ({
+      id: c.id, label: c.label, level: c.verdict.level, brief: c.brief,
+      profitBrief: c.profitBrief, profitCount: c.profitCount,
+      profitKnown: c.profitKnown, missingTargets: c.targets.missing,
+    })), accountCols.map(c => ({
+      cashWeeks: c.weeks, cashLike: c.book.cashLike, kind: c.kind,
+    })));
+  }
+}
+
+// Use the effective lines, including fractional percentages, in the guide and
+// in the cards. Display rounding for measured values must not change a rule.
+const riskPct = value => riskToInput(value, 100) + "%";
+const riskCashLabel = ["现金", ...CASH_EQUIVALENTS].join(" + ");
+const riskFloor = cfg => "US$" + cfg.pm_floor.toLocaleString("en-US", { maximumFractionDigits: 6 });
+
+function renderRiskLegend(cfg) {
+  const source = key => `（${riskSource(key)}）`;
+  const putSteps = cfg.put_close_warn < cfg.put_close_stop
+    ? `达到 ${cfg.put_close_warn} 倍${source("put_close_warn")}预警，达到 ${cfg.put_close_stop} 倍${source("put_close_stop")}触发止损提醒`
+    : `预警与止损线相同，达到 ${cfg.put_close_stop} 倍${source("put_close_stop")}直接触发止损提醒`;
+  $("risk-legend").innerHTML = `
+    <li><b>卖 put 名义</b>按行权价 × 张数 × 合约乘数计算。全部上限为净值的 ${cfg.put_nav_max} 倍${source("put_nav_max")}，单标的上限为 ${cfg.single_put_nav_max} 倍${source("single_put_nav_max")}。超线后只许替换，不许净新增。</li>
+    <li><b>非核心标的</b>按正股市值、期权多头市值和卖 put 名义之和计算，上限为净值的 ${riskPct(cfg.noncore_assigned_max)}${source("noncore_assigned_max")}。单户只卖出一张时豁免。</li>
+    <li><b>AI 硬件簇</b>合计正股市值、多头 call 名义和卖 put 名义，上限为净值的 ${cfg.cluster_nav_max} 倍${source("cluster_nav_max")}。缺少正股报价时，多头 call 按行权价估算。</li>
+    <li><b>回撤断路器</b>从最近 ${cfg.drawdown_days} 条净值记录${source("drawdown_days")}的高点计算，剔除出入金。回撤达到 ${riskPct(cfg.drawdown_stop)}${source("drawdown_stop")}停卖 put，达到 ${riskPct(cfg.drawdown_halt)}${source("drawdown_halt")}只减不加。</li>
+    <li><b>组合保证金户</b>净值低于 ${riskFloor(cfg)}${source("pm_floor")}标红，线上缓冲不足净值的 ${riskPct(cfg.pm_warn)}${source("pm_warn")}标黄。IBKR 自己的线是 US$100k，低于它只接受降低保证金的交易。</li>
+    <li><b>现金户</b>每周到期的卖 put 名义超过${riskCashLabel}时标红。累计超过时标黄，假设接货后继续持有。</li>
+    <li><b>持仓提醒</b>卖 put 平仓价相对权利金${putSteps}。正股较成本下跌达到 ${riskPct(cfg.stock_drop_warn)}${source("stock_drop_warn")}时预警。</li>
+    <li>以上规则逐户判断。合并比例用合计名义除以合计净值。</li>`;
+  $("profit-threshold").textContent = riskPct(cfg.profit_take);
 }
 
 // An account-wide conclusion: nothing to list, so it reads as one line.
@@ -677,7 +730,7 @@ function riskBlockedRow(b) {
             + "所以不再判。到「目标价」里重填", "amber"];
   }
   return ["目标价未判", "这个账户没有正股",
-          "目标价只判持有正股 / ETF 的账户。这里只有 call，call 的盈利照旧走 10% 线", "muted"];
+          "目标价只判持有正股 / ETF 的账户。这里只有 call，仍按单笔盈利线判断", "muted"];
 }
 
 // Every name with something to say in one account. A name's tiers and its
@@ -705,18 +758,28 @@ function riskProfitGroups(c) {
   return groups;
 }
 
-// Its own panel, one card per account: a reminder that something can be closed,
-// which says nothing about whether the next order may go in.
+// One status feeds both the home view and the detailed panel. Count reached
+// tiers, not symbols or all tiers in a plan. Report incomplete checks separately.
+function riskProfitSummary(positions, targets, profits) {
+  if (!positions) {
+    return { profitCount: 0, profitKnown: false, profitBrief: "持仓不完整，止盈未判" };
+  }
+  const lines = profits.reduce((n, p) => n + p.rows.length, 0);
+  const hits = targets.groups.reduce((n, g) => n + g.hits, 0);
+  const parts = [];
+  if (hits) parts.push(`${hits} 档到价`);
+  if (lines) parts.push(`${lines} 笔到线`);
+  if (!targets.known) parts.push("目标价未判");
+  else if (targets.blocked.length) parts.push(`${targets.blocked.length} 项目标价未判`);
+  return { profitCount: hits + lines, profitKnown: targets.known && !targets.blocked.length,
+           profitBrief: parts.join(" · ") || "没有持仓到线" };
+}
+
 function renderProfitPanel(cols, cfg) {
-  const lines = (c) => c.profits.reduce((s, p) => s + p.rows.length, 0);
-  const hits = (c) => c.targets.groups.reduce((s, g) => s + g.hits, 0);
-  const fell = (c) => c.targets.groups.some(g => g.fell);
-  const brief = (c) => !c.coverage.positions ? "持仓不完整，止盈未判"
-    : [hits(c) && `${hits(c)} 档到价`, lines(c) && `${lines(c)} 笔到线`]
-    .filter(Boolean).join(" · ") || "没有持仓到线";
-  const tone = (c) => (fell(c) ? "amber" : hits(c) || lines(c) ? "up" : "muted");
+  const warn = c => !c.profitKnown || c.targets.groups.some(g => g.fell);
+  const tone = c => warn(c) ? "amber" : c.profitCount ? "up" : "muted";
   const known = cols.every(c => c.targets.known);
-  $("profit-note").textContent = `单笔盈利 ≥ ${fmtPct(cfg.profit_take, 0)}`
+  $("profit-note").textContent = `单笔盈利 ≥ ${riskPct(cfg.profit_take)}（${riskSource("profit_take")}）`
     + (known ? " · 目标价按收盘判" : " · 目标价没读到，未判");
   const missing = known ? [...new Set(cols.flatMap(c => c.targets.missing))].sort() : [];
   $("profit-nudge").hidden = !missing.length;
@@ -725,12 +788,12 @@ function renderProfitPanel(cols, cfg) {
     const groups = riskProfitGroups(c);
     return `<div class="risk-verdict-card profit">`
       + `<div class="risk-verdict-head"><span class="risk-verdict-icon">◎</span>`
-      + `<span><b>${esc(c.label)}</b> <span class="${tone(c)}">${brief(c)}</span></span></div>`
+      + `<span><b>${esc(c.label)}</b> <span class="${tone(c)}">${esc(c.profitBrief)}</span></span></div>`
       + (groups.length ? `<div class="risk-groups">${groups.join("")}</div>` : "")
       + `</div>`;
   }).join("");
   $("profit-summary").innerHTML = cols.map(c =>
-    `<span class="risk-sum ${fell(c) || !c.coverage.positions ? "amber" : "ok"}">◎ <b>${esc(c.label)}</b>：${brief(c)}</span>`).join("");
+    `<span class="risk-sum ${warn(c) ? "amber" : "ok"}">◎ <b>${esc(c.label)}</b>：${esc(c.profitBrief)}</span>`).join("");
 }
 
 function renderRiskVerdict(cols, cfg) {
@@ -738,7 +801,8 @@ function renderRiskVerdict(cols, cfg) {
     const v = c.verdict;
     const alerts = [];
     const groups = [];
-    const ddText = c.dd ? `近 ${cfg.drawdown_days} 个交易日回撤 ${fmtPct(c.dd.dd, 1)}` : "";
+    const breakerLine = v.breaker === 2 ? "drawdown_halt" : "drawdown_stop";
+    const ddText = c.dd ? `近 ${cfg.drawdown_days} 个交易日回撤 ${fmtPct(c.dd.dd, 1)}，阈值 ${riskPct(cfg[breakerLine])}（${riskSource(breakerLine)}）` : "";
     if (v.breaker === 2) {
       alerts.push(riskAlertHtml("down", "二级断路器：只减不加", `${ddText}，正股和期权多头也停`));
     } else if (v.breaker === 1) {
@@ -753,20 +817,22 @@ function renderRiskVerdict(cols, cfg) {
         `净值再跌 ${fmtPct(c.pm.pct, 1)} 就破线`));
     }
     if (v.cashShort) {
-      alerts.push(riskAlertHtml("down", `${v.cashShort} 个到期周的卖 put 名义超过现金 + BOXX`));
+      alerts.push(riskAlertHtml("down", `${v.cashShort} 个到期周的卖 put 名义超过${riskCashLabel}`));
     }
     if (v.crossed.length) {
       // riskVerdict words each as "<name> <ratio>"; a name may itself hold a
       // space ("卖 put", "AI 硬件簇"), so only the last one separates them.
       const rows = v.crossed.map(s => {
         const at = s.lastIndexOf(" ");
-        return [s.slice(0, at), s.slice(at + 1)];
+        const u = s.slice(0, at);
+        const key = u === "卖 put" ? "put_nav_max" : u === "AI 硬件簇" ? "cluster_nav_max" : "single_put_nav_max";
+        return [u, `${s.slice(at + 1)} / ${cfg[key]}x（${riskSource(key)}）`];
       });
       groups.push(riskGroupHtml("down", `超线 ${v.crossed.length} 项`, "只许替换，不许净新增", rows));
     }
     if (v.noncoreOver) {
       groups.push(riskGroupHtml("down", `非核心超线 ${v.noncoreOver} 只`,
-        `全部 put 行权后超净值 ${fmtPct(cfg.noncore_assigned_max, 0)}，且不止 1 张`,
+        `全部 put 行权后超净值 ${riskPct(cfg.noncore_assigned_max)}（${riskSource("noncore_assigned_max")}），且不止 1 张`,
         c.judge.noncore.filter(n => n.over).map(n => [`${n.u} ×${n.contracts}`, fmtPct(n.ratio, 1),
           `现有仓位 ${fmtMoney(n.held)} + 卖 put 名义 ${fmtMoney(n.put)}`])));
     }
@@ -776,16 +842,16 @@ function renderRiskVerdict(cols, cfg) {
       .map(p => [riskPutLabel(p), fmtX(p.ratio),
                  `平仓 ${fmtMoney(p.close)} ÷ 卖出时收的权利金 ${fmtMoney(p.premium)}`]);
     if (v.putStops) {
-      groups.push(riskGroupHtml("down", `止损线：${v.putStops} 张卖 put`,
-        `平仓价达到权利金的 ${+cfg.put_close_stop.toFixed(2)} 倍`, putsAt("red")));
+      groups.push(riskGroupHtml("down", `止损线 · 卖 put ${c.counts.red}`,
+        `平仓价达到权利金的 ${cfg.put_close_stop} 倍（${riskSource("put_close_stop")}）`, putsAt("red")));
     }
     if (v.putWarns) {
-      groups.push(riskGroupHtml("amber", `预警：${v.putWarns} 张卖 put`,
-        `平仓价达到权利金的 ${+cfg.put_close_warn.toFixed(2)} 倍，该复盘 / 考虑 roll`, putsAt("amber")));
+      groups.push(riskGroupHtml("amber", `预警 · 卖 put ${c.counts.amber}`,
+        `平仓价达到权利金的 ${cfg.put_close_warn} 倍（${riskSource("put_close_warn")}）`, putsAt("amber")));
     }
     if (v.stockDrops) {
       groups.push(riskGroupHtml("amber", `${v.stockDrops} 只正股`,
-        `较持仓成本跌 ≥ ${fmtPct(cfg.stock_drop_warn, 0)}`,
+        `较持仓成本跌 ≥ ${riskPct(cfg.stock_drop_warn)}（${riskSource("stock_drop_warn")}）`,
         c.stops.stockHits.map(s => [s.u, fmtPct(s.ret, 1),
           `成本价 ${fmtMoney(s.cost, 2)}，现价 ${fmtMoney(s.price, 2)}`])));
     }
@@ -825,7 +891,7 @@ function renderRiskTable(cols, cfg) {
     ? fn(c) : blank(c, "未判", "持仓或净值不完整"));
 
   const rows = [];
-  rows.push(row("卖 put 名义 ÷ 净值", `≤ ${fmtX(cfg.put_nav_max)}`, exposure(c => {
+  rows.push(row("卖 put 名义 ÷ 净值", `≤ ${cfg.put_nav_max}x`, exposure(c => {
     const p = c.judge.put;
     if (p.ratio == null) return blank(c);
     return cell(c, fmtX(p.ratio), p.over ? "down" : "",
@@ -833,14 +899,14 @@ function renderRiskTable(cols, cfg) {
       `卖 put 名义 ${fmtMoney(p.notional)} ÷ 净值 ${fmtMoney(c.judge.nav)}`);
   })));
   cfg.watch.forEach((u, i) => {
-    rows.push(row(`${esc(u)} 卖 put ÷ 净值`, `≤ ${fmtX(cfg.single_put_nav_max)}`, exposure(c => {
+    rows.push(row(`${esc(u)} 卖 put ÷ 净值`, `≤ ${cfg.single_put_nav_max}x`, exposure(c => {
       const w = c.judge.watch[i];
       if (!w || !w.notional) return blank(c, "无");
       return cell(c, fmtX(w.ratio), w.over ? "down" : "", fmtK(w.notional));
     })));
   });
   rows.push(row(cfg.watch.length ? "其余单标的 卖 put 最大" : "单标的 卖 put 最大",
-    `≤ ${fmtX(cfg.single_put_nav_max)}`, exposure(c => {
+    `≤ ${cfg.single_put_nav_max}x`, exposure(c => {
       const [top, ...rest] = c.judge.single;
       if (!top) return blank(c, "无");
       const more = rest.filter(r => r.over);
@@ -850,7 +916,7 @@ function renderRiskTable(cols, cfg) {
         : fmtK(top.notional);
       return cell(c, `${esc(top.u)} ${fmtX(top.ratio)}`, top.over ? "down" : "", sub);
     })));
-  rows.push(row("非核心行权后最大", `≤ ${fmtPct(cfg.noncore_assigned_max, 0)} 或只开 1 张`, exposure(c => {
+  rows.push(row("非核心行权后最大", `≤ ${riskPct(cfg.noncore_assigned_max)} 或只开 1 张`, exposure(c => {
     if (!cfg.core) return blank(c, "—", "核心持仓没读到");
     // Per account: two accounts holding one contract each are both within it.
     if (c.merged) return blank(c, "—", "按账户判：只开 1 张是每户自己的");
@@ -862,7 +928,7 @@ function renderRiskTable(cols, cfg) {
       more ? `另 ${more} 只超线` : fmtK(top.total),
       `现有仓位 ${fmtMoney(top.held)} + 卖 put 名义 ${fmtMoney(top.put)}`);
   })));
-  rows.push(row("AI 硬件簇 ÷ 净值", `≤ ${fmtX(cfg.cluster_nav_max)}`, exposure(c => {
+  rows.push(row("AI 硬件簇 ÷ 净值", `≤ ${cfg.cluster_nav_max}x`, exposure(c => {
     const k = c.judge.cluster;
     if (k.ratio == null) return blank(c);
     if (!k.total) return blank(c, "无");
@@ -884,7 +950,7 @@ function renderRiskTable(cols, cfg) {
       })));
   }
   rows.push(row(`近 ${cfg.drawdown_days} 个交易日回撤`,
-    `≤ −${fmtPct(cfg.drawdown_stop, 0)} 停卖 put · ≤ −${fmtPct(cfg.drawdown_halt, 0)} 只减不加`,
+    `≤ −${riskPct(cfg.drawdown_stop)} 停卖 put · ≤ −${riskPct(cfg.drawdown_halt)} 只减不加`,
     cols.map(c => {
       if (!c.coverage.flows || !c.coverage.nav) return blank(c, "未判", "净值或出入金流水不完整");
       if (!c.dd) return blank(c, "未判", "净值序列不足 5 个点");
@@ -911,9 +977,11 @@ function renderRiskCash(cols) {
   el.innerHTML = cash.map(c => {
     if (!c.weeks) return `<h3>${esc(c.label)} · 现金户：持仓或净值不完整，到期周未判</h3>`;
     const weeks = c.weeks || [];
-    const head = `<h3>${esc(c.label)} · 现金户：到期周卖 put 名义 vs 现金 + BOXX `
+    const head = `<h3>${esc(c.label)} · 现金户：到期周卖 put 名义 vs ${riskCashLabel} `
       + `<span class="muted">${fmtMoney(c.book.cashLike)}</span></h3>`;
-    if (!weeks.length) return `${head}<div class="muted">没有卖出的 put。</div>`;
+    if (!weeks.length) return `${head}<div class="muted">${c.judge.unparsed
+      ? "存在未识别的卖出合约，到期周未判。" : "没有卖出的 put。"}</div>`;
+    if (typeof renderCoverageLink === "function") return head + renderCoverageLink(c);
     const label = (w) => {
       if (w.weekStart === Infinity) return "到期日未识别";
       const f = (t) => { const d = new Date(t); return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`; };
@@ -932,8 +1000,8 @@ function renderRiskCash(cols) {
       </tr>`).join("");
     return `${head}<div class="table-wrap"><table class="holdings">
       <thead><tr><th>到期周</th><th class="num">DTE</th><th>卖出 put</th>
-        <th class="num">当周名义</th><th class="num">÷ 现金+BOXX</th>
-        <th class="num">累计名义</th><th class="num">累计 ÷ 现金+BOXX</th></tr></thead>
+        <th class="num">当周名义</th><th class="num">÷ 现金及等价物</th>
+        <th class="num">累计名义</th><th class="num">累计 ÷ 现金及等价物</th></tr></thead>
       <tbody>${body}</tbody></table></div>`;
   }).join("");
 }
@@ -1014,6 +1082,12 @@ function openRiskModal() {
   $("risk-modal-close").focus();
 }
 
+function repaintForRiskSettings() {
+  if (!currentDataRef.allAccounts) return;
+  renderAccountSwitcher();
+  renderSelected();
+}
+
 function closeRiskModal() {
   $("risk-modal").hidden = true;
   document.body.classList.remove("modal-open");
@@ -1070,7 +1144,7 @@ async function saveRiskSettings() {
     currentDataRef.riskSettingsError = null;
     closeRiskModal();
     showToast("success", "已保存", "风险闸门设置已更新");
-    renderRiskGate();
+    repaintForRiskSettings();
   } catch (exc) {
     $("risk-status").textContent = "";
     showToast("error", "保存失败", String(exc));
@@ -1367,5 +1441,7 @@ document.addEventListener("DOMContentLoaded", () => {
       currentDataRef.riskSettingsError = String(exc.message || exc);
       $("risk-btn").title = "设置读取失败，刷新页面重试";
     })
-    .then(() => { if (currentDataRef.allAccounts) renderRiskGate(); });
+    // Labels and account kinds reach the switcher, the home page and the
+    // expiry calendar too, so repaint the page and not just the gate.
+    .then(repaintForRiskSettings);
 });

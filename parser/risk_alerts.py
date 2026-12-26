@@ -142,8 +142,7 @@ def parse_expiry(s: Any) -> date | None:
     try:
         return date(2000 + int(m.group(3)), mon, int(m.group(1)))
     except ValueError:
-        # JS Date.UTC rolls 31FEB over into March; a statement never prints
-        # one, and "unparseable" is the honest reading here.
+        # Keep invalid dates in the same undated bucket as the dashboard.
         return None
 
 
@@ -471,7 +470,7 @@ def risk_verdict(judge: dict, dd: dict | None, pm: dict | None,
     }
 
 
-def risk_brief(v: dict, cfg: dict) -> str:
+def risk_brief(v: dict, cfg: dict, counts: dict | None = None) -> str:
     parts = []
     if v["breaker"] == 2:
         parts.append("只减不加")
@@ -487,12 +486,14 @@ def risk_brief(v: dict, cfg: dict) -> str:
         parts.append("PM 缓冲薄")
     if v["cashShort"]:
         parts.append(f"{v['cashShort']} 周现金不够")
-    if v["putStops"]:
-        parts.append(f"{v['putStops']} 张 put 到止损线")
-    if v["putWarns"]:
-        parts.append(f"{v['putWarns']} 张 put 到预警线")
+    # putStops / putWarns count rows; one row can be several contracts.
+    for field, tone, name in (("putStops", "red", "止损"), ("putWarns", "amber", "预警")):
+        if v[field]:
+            qty = f"{v[field]} 组，共 {counts[tone]:g} 张" if counts else f"{v[field]} 张"
+            parts.append(f"{qty} put 到{name}线")
     if v["stockDrops"]:
-        parts.append(f"{v['stockDrops']} 只正股跌 ≥ {fmt_pct(cfg['stock_drop_warn'], 0)}")
+        threshold = js_fixed(cfg["stock_drop_warn"] * 100, 6).rstrip("0").rstrip(".")
+        parts.append(f"{v['stockDrops']} 只正股跌 ≥ {threshold}%")
     return " · ".join(parts) if parts else "线内"
 
 
@@ -629,6 +630,9 @@ def evaluate(accounts: dict[str, dict], risk_settings: dict | None,
     for acct_id in sorted(accounts):
         data = accounts[acct_id]
         col = account_column(acct_id, data, cfg, books[acct_id])
+        counts = Counter()
+        for put in col["stops"]["putHits"]:
+            counts[put["level"]] += put["qty"]
         label = (cfg["accounts"].get(acct_id) or {}).get("label") or ""
         masked = mask_account_id(acct_id)
         row = {
@@ -637,7 +641,7 @@ def evaluate(accounts: dict[str, dict], risk_settings: dict | None,
             "kind": col["kind"],
             "as_of": dates[acct_id],
             "level": col["verdict"]["level"],
-            "brief": risk_brief(col["verdict"], cfg),
+            "brief": risk_brief(col["verdict"], cfg, counts),
             "items": _items(col, cfg),
         }
         gaps = _unassessed(data, col)

@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>IBKR 持仓面板</title>
   <link rel="stylesheet" href="/static/css/style.css" />
-  <script src="https://d3js.org/d3.v7.min.js" defer></script>
   <script src="/static/js/dashboard.js" defer></script>
   <!-- 13F overlay: separate file, and deferred AFTER dashboard.js because it
        uses its helpers ($, esc, fmtMoney, currentDataRef, showToast). -->
@@ -14,6 +13,8 @@
   <script src="/static/js/risk.js" defer></script>
   <!-- Delta exposure: likewise. -->
   <script src="/static/js/delta.js" defer></script>
+  <link rel="stylesheet" href="/static/css/views.css" />
+  <script src="/static/js/views.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -25,9 +26,6 @@
       </div>
     </div>
     <div class="actions">
-      <button id="pos-btn" class="ghost-btn" type="button" disabled title="读取持仓规则中…">
-        <span>◎</span><span>核心持仓</span>
-      </button>
       <button id="refresh-btn" class="refresh" type="button" title="从 IBKR 自动同步最新数据">
         <span class="refresh-icon">⟳</span>
         <span class="refresh-label">刷新 IBKR</span>
@@ -64,22 +62,46 @@
     </section>
 
     <section class="dashboard" id="dashboard" hidden>
-      <div class="account-switcher" id="account-switcher" hidden></div>
+      <nav id="page-nav" aria-label="投资组合">
+        <a href="#overview">总览</a>
+        <a href="#holdings">持仓</a>
+        <a href="#risk">风险与到期</a>
+        <a href="#review">复盘</a>
+        <a href="#research">研究</a>
+      </nav>
+      <div class="scope-row">
+        <div class="account-switcher" id="account-switcher" role="group" aria-label="切换账户" hidden></div>
+      </div>
 
-      <!-- KPI Cards -->
-      <div class="kpi-grid">
+      <section class="workspace-view" data-page="overview" aria-label="总览">
+        <div class="summary-sheet">
+          <div class="summary-top">
         <div class="kpi" data-tone="primary">
-          <div class="kpi-label">总净值</div>
+          <div class="kpi-label" id="kpi-nav-label">总净值</div>
           <div class="kpi-value" id="kpi-nav">$0</div>
+          <div class="kpi-sub" id="common-nav" hidden></div>
           <div class="kpi-sub" id="kpi-twr">收益率 —</div>
         </div>
+            <a href="#review" id="nav-preview" aria-label="查看净值复盘"></a>
+        <div class="kpi" data-tone="pnl" id="kpi-ytd-card" hidden>
+          <div class="kpi-label" id="kpi-ytd-label">今年盈亏 YTD</div>
+          <div class="kpi-value" id="kpi-ytd">$0</div>
+          <div class="kpi-sub" id="kpi-ytd-sub">—</div>
+        </div>
+        <div class="kpi" data-tone="pnl">
+          <div class="kpi-label">浮动盈亏</div>
+          <div class="kpi-value" id="kpi-unrealized">$0</div>
+          <div class="kpi-sub" id="kpi-realized">已实现 $0</div>
+        </div>
+          </div>
+          <div class="summary-bottom">
         <div class="kpi" data-tone="stock">
           <div class="kpi-label">股票</div>
           <div class="kpi-value" id="kpi-stock">$0</div>
           <div class="kpi-sub" id="kpi-stock-pct">占比 —</div>
         </div>
         <div class="kpi" data-tone="option">
-          <div class="kpi-label">期权敞口</div>
+          <div class="kpi-label">期权市值（多空相加）</div>
           <div class="kpi-value" id="kpi-options">$0</div>
           <div class="kpi-sub" id="kpi-options-detail">多 — / 空 —</div>
         </div>
@@ -88,125 +110,40 @@
           <div class="kpi-value" id="kpi-cash">$0</div>
           <div class="kpi-sub" id="kpi-cash-pct">占比 —</div>
         </div>
-        <div class="kpi" data-tone="pnl">
-          <div class="kpi-label">浮动盈亏</div>
-          <div class="kpi-value" id="kpi-unrealized">$0</div>
-          <div class="kpi-sub" id="kpi-realized">已实现 $0</div>
-        </div>
-        <div class="kpi" data-tone="pnl" id="kpi-ytd-card" hidden>
-          <div class="kpi-label" id="kpi-ytd-label">今年盈亏 YTD</div>
-          <div class="kpi-value" id="kpi-ytd">$0</div>
-          <div class="kpi-sub" id="kpi-ytd-sub">—</div>
-        </div>
-      </div>
-
-      <!-- Risk gate: the selected account; 总账户 shows every account side by side -->
-      <section class="panel" id="risk-panel" hidden>
-        <div class="panel-head">
-          <h2 class="risk-title">
-            <button id="risk-toggle" class="risk-toggle" type="button"
-                    aria-expanded="true" aria-controls="risk-body" title="收起 / 展开">
-              <span class="risk-chevron" aria-hidden="true">▾</span>风险闸门
-            </button>
-            <span class="panel-note">下单前看一眼</span>
-          </h2>
-          <div class="risk-head-right">
-            <span class="panel-note" id="risk-note"></span>
-            <button id="risk-btn" class="ghost-btn risk-btn" type="button" disabled title="读取风险闸门设置中…">设置</button>
+            <a href="#holdings" class="text-link">持仓明细 →</a>
           </div>
         </div>
-        <!-- Collapsed, the panel keeps one line of verdict: folding the gate
-             away must not fold the alarm away with it. -->
-        <div class="risk-summary" id="risk-summary" hidden></div>
-        <div id="risk-body">
-          <div class="risk-verdict" id="risk-verdict"></div>
-          <!-- Folded: the cards above already name everything at a line. This
-               adds the figures still inside theirs, and the 合并 column. -->
-          <details class="risk-rules">
-            <summary>规则明细 <span class="muted">线内的比值、金额和合并列</span></summary>
-            <div class="table-wrap">
-              <table class="holdings risk-table" id="risk-table"></table>
-            </div>
-          </details>
-          <div class="margin-foot" id="risk-table-note"></div>
-          <div class="risk-sub-section" id="risk-cash" hidden></div>
-          <ul class="risk-legend">
-            <li><b>超线</b> → 只许替换，不许净新增。线是默认值、没正式采纳，在「设置」里改，账户类型也在那里标。</li>
-            <li><b>卖 put 名义</b> = 行权价 × 股数：全部被行权要付的钱，不分价内外。</li>
-            <li><b>非核心线</b>：没勾「核心持仓」的标的，只要卖了 put，就算（正股 + 期权多头市值 + 全部卖 put 名义）÷ 净值，不超过 10% 或只开 1 张都算线内，否则标红。按账户判，合并列不判。</li>
-            <li><b>AI 硬件簇</b> = 成员的正股市值 + LEAP 名义（正股价 × 股数）+ 卖 put 名义。</li>
-            <li><b>回撤断路器</b>：−10% → 停卖 put（roll 不加张数和名义，闲置现金可以买正股和期权多头）；−20% → 只减不加。回撤剔除出入金，从窗口内最高点算。</li>
-            <li><b>组合保证金线</b>：净值低于 US$100k，IBKR 只接受降低保证金的交易。<b>现金户</b>：每个到期周的卖 put 名义对比现金 + BOXX，累计列假设接来的股票不卖。</li>
-            <li><b>卖 put 预警 / 止损</b>：单张平仓价（期权持仓表的「市值」）÷ 卖出时收的权利金，到 2 倍 → 黄，该复盘 / 考虑 roll；到 3 倍 → 红，止损线。收 $100 的 put，平仓要 $200 黄、$300 红。<b>正股</b>较持仓成本跌 ≥ 20% → 黄。黄的只报警，不改下单的结论。这两条按单笔持仓、按账户判，到线的全部列出，合并列不判。</li>
-            <li>跟着账号页签走；<b>总账户</b>把两户并排，加一列合并（名义之和 ÷ 净值之和）。</li>
-          </ul>
+        <details class="metric-notes">
+          <summary>报表日期与收益口径</summary>
+          <div id="valuation-details"></div>
+        </details>
+        <div class="home-panels">
+          <section class="panel">
+            <div class="panel-head"><h2>风险与止盈</h2><a href="#risk" class="text-link">查看风险 →</a></div>
+            <div id="home-risk"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2>卖方到期周</h2><a href="#expiry-panel" id="expiry-link" class="text-link">完整日历 →</a></div>
+            <div id="home-expiry"></div>
+            <div id="home-coverage"></div>
+          </section>
         </div>
       </section>
 
-      <!-- Take-profit reminders. Apart from the gate because they say what can
-           be closed, not whether the next order may go in. -->
-      <section class="panel" id="profit-panel" hidden>
+      <section class="workspace-view" data-page="holdings" aria-label="持仓" hidden>
+        <div class="view-head"><h1>持仓</h1><div class="jump-links"><a href="#stocks-panel">股票明细</a><a href="#options-panel">期权明细</a><a href="#delta-panel">Delta 敞口</a></div>      <button id="pos-btn" class="ghost-btn" type="button" disabled title="读取持仓规则中…">
+        <span>◎</span><span>核心持仓</span>
+      </button></div>
+      <section class="panel" id="allocation-panel">
         <div class="panel-head">
-          <h2 class="risk-title">
-            <button id="profit-toggle" class="risk-toggle" type="button"
-                    aria-expanded="true" aria-controls="profit-body" title="收起 / 展开">
-              <span class="risk-chevron" aria-hidden="true">▾</span>止盈提醒
-            </button>
-            <span class="panel-note" id="profit-note"></span>
-          </h2>
-          <div class="risk-head-right">
-            <button id="target-btn" class="ghost-btn risk-btn" type="button" disabled title="读取目标价中…">目标价</button>
-          </div>
+          <h2>资产配置</h2>
+          <span class="panel-note" id="alloc-note">现金 / 股票 / 期权多头 — 反映资本部署到哪里</span>
         </div>
-        <div class="risk-summary" id="profit-summary" hidden></div>
-        <div id="profit-body">
-          <div class="profit-nudge" id="profit-nudge" hidden>
-            <span>这些杠杆 ETF 没有待触发的目标价：<b id="profit-nudge-list"></b></span>
-            <button id="profit-nudge-btn" class="ghost-btn risk-btn" type="button">去设置</button>
-          </div>
-          <div class="risk-verdict" id="profit-list"></div>
-          <div class="margin-foot">正股、ETF、call 按单笔持仓和账户判，盈利就是持仓表的「回报」，卖出的 call 按权利金算，put 暂不判。设了目标价的正股不走这条线：按收盘价判，到价后一直显示，直到这个账户减仓，或者在「目标价」里改掉、删掉这一档。只是提醒，不会下单，也不改风险闸门的结论；10% 线在风险闸门的「设置」里改。</div>
-        </div>
+        <div id="alloc-bar" class="alloc-bar"></div>
+        <div id="alloc-legend" class="alloc-legend"></div>
       </section>
 
-      <!-- NAV history -->
-      <section class="panel" id="nav-history-panel" hidden>
-        <div class="panel-head">
-          <h2>净值曲线</h2>
-          <span class="panel-note" id="nav-history-note"></span>
-        </div>
-        <div id="nav-chart" class="nav-chart"></div>
-        <div id="nav-stats" class="nav-stats"></div>
-        <div class="margin-foot">收益 / 回撤 / 波动按剔除出入金的 TWR 链计算（入金不算涨、出金不算跌）；
-          曲线本身画的是原始净值。窗口 = 报表期间，旧数据需重新「刷新 IBKR」后才有此面板。</div>
-      </section>
-
-      <!-- Weekly recap -->
-      <section class="panel" id="weekly-panel" hidden>
-        <div class="panel-head">
-          <h2 id="weekly-title">周复盘</h2>
-          <span class="panel-note" id="weekly-note"></span>
-        </div>
-        <div class="weekly-summary" id="weekly-summary"></div>
-        <div class="dual-list">
-          <div>
-            <h3 class="up">赢家 Top 5</h3>
-            <div id="weekly-winners" class="weekly-bars"></div>
-          </div>
-          <div>
-            <h3 class="down">输家 Top 5</h3>
-            <div id="weekly-losers" class="weekly-bars"></div>
-          </div>
-        </div>
-        <div class="margin-foot">按标的合并该 ticker 的股票 + 全部期权腿：盈亏 = 浮动盈亏变化 + 已实现变化
-          （权利金衰减、roll、行权都计入），分红不计入。已实现变化取自滚动一年窗口：一年前平掉、
-          整行滑出窗口的合约已自动剔除；但仍在交易的标的若约一年前同一周有大额平仓，仍会失真。
-          价格列只对持有正股的标的显示。快照在每次刷新/上传时自动留存，对比基线取 5–16 天前
-          最接近 7 天的一份。</div>
-      </section>
-
-      <!-- Treemap -->
-      <section class="panel">
+      <section class="panel" id="map-panel">
         <div class="panel-head">
           <h2>持仓地图</h2>
           <span class="panel-note">方块面积 = 持仓市值 · 颜色 = 浮动盈亏</span>
@@ -218,7 +155,46 @@
           没有正股的标的不在地图上，看下面那张表。</div>
       </section>
 
-      <!-- Delta exposure: every position as the shares it moves like, sold puts included -->
+      <section class="panel" id="core-panel" hidden>
+        <div class="panel-head">
+          <h2>核心持仓与仓位区间</h2>
+          <span class="panel-note" id="core-note"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="holdings">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th class="num">敞口</th>
+                <th class="num sortable" data-sort="weight">占总资产 <span class="sort-ind"></span></th>
+                <th class="num">目标区间</th>
+                <th>位置</th>
+                <th class="sortable" data-sort="status">状态 <span class="sort-ind"></span></th>
+              </tr>
+            </thead>
+            <tbody id="core-body"></tbody>
+          </table>
+        </div>
+        <details class="risk-rules"><summary>仓位区间与提醒规则</summary>
+          <div class="margin-foot">敞口 = <b>正股市值 + 期权多头市值</b>，即实际投进这个标的的资本。
+          期权多头按<b>市值</b>而不是名义计入（LEAPS call 按 strike×100 会虚报成几倍的仓位）；
+          卖方期权两边都不计 —— 卖 put 本身没投入资本（担保金已经算在现金里），
+          卖 call 压的是上面已经算过的正股的上涨空间。所以<b>只卖 put 的标的在这里是 0%</b>，
+          那是定义本身，不是漏算：被行权风险是另一个问题，风险闸门（卖 put 名义、组合保证金线、到期周 vs 现金）和「卖方到期日历」管它；
+          把卖 put 按 delta 折成正股的敞口，看下方的「Delta 敞口」。
+          区间照样按投入资本判，只有一个例外：<b>欠配的标的，如果卖 put 按 delta 折出的敞口加上现有仓位已经超过区间上限</b>，
+          不再标欠配，改标「卖 put 已折 X%」—— 卖 put 多半是收租、不打算接股，所以不算进投入资本，但那也不是还能加仓的意思。
+          分母是<b>当前账号</b>的总净值，切换账号这一列的数字会跟着变；「总账户」页签下算的是合并后的账。
+          区间规则本身是<b>全局共享</b>的一套，同一个 5% – 10% 分别套在每本账上 ——
+          所以一个标的只在另一个账号里持有时，这里会显示 0% 并打「本账号无持仓」。
+          目标区间的两端都是你自己填的百分比：下限留空按 0% 算（不报欠配），上限留空按 100% 算
+          （不报超上限）。<b>核心持仓</b>不参与区间判定（只决定风险闸门的非核心线算不算这只），在这里只是热力图上的白圈和这张表「按状态」排序时的优先级 ——
+          下限既然是填出来的，再拿一个勾选框把它关掉只会让人填了数字却等不到提醒。
+          排序：点「状态」或「占总资产」表头，再点一次反向。默认按状态，超上限、欠配排在前面；选哪种记在当前浏览器。
+          规则在「持仓」页的「核心持仓」里改，存在服务器上（<code>uploads/.position_settings.json</code>）。</div>
+        </details>
+      </section>
+
       <section class="panel" id="delta-panel" hidden>
         <div class="panel-head">
           <h2 class="risk-title">
@@ -253,6 +229,7 @@
               <tbody id="delta-rows"></tbody>
             </table>
           </div>
+          <details class="risk-rules"><summary>Delta 计算与估算限制</summary>
           <div class="margin-foot">把每个持仓折成「跟着涨跌的股数」：<b>Delta 股数</b> = 正股股数 + 每张合约的 delta × 张数 × 合约乘数，
             <b>Delta 市值</b> = Delta 股数 × 收盘价。<b>卖 put 的 delta 是正的</b> —— 跌的时候它跟正股一起亏，越价内越接近一张顶 100 股；
             「核心持仓与仓位区间」按投入资本算，只卖 put 的标的在那里是 0%，在这里按 delta 算进来。
@@ -265,59 +242,10 @@
             杠杆 ETF 按 ETF 自己的价格算，没再乘杠杆倍数；BOXX / SGOV 当现金，不计。点标的展开每张合约。
             股数显示到 0.1 股，Delta 市值用的是没取整的股数，拿表里的股数手算会差一点；鼠标停在 Delta 市值上看精确的乘式。
             点标题可以收起，收起后留一行合计（收起状态记在当前浏览器）。</div>
+        </details>
         </div>
       </section>
 
-      <!-- Core holdings vs caps -->
-      <section class="panel" id="core-panel" hidden>
-        <div class="panel-head">
-          <h2>核心持仓与仓位区间</h2>
-          <span class="panel-note" id="core-note"></span>
-        </div>
-        <div class="table-wrap">
-          <table class="holdings">
-            <thead>
-              <tr>
-                <th>标的</th>
-                <th class="num">敞口</th>
-                <th class="num sortable" data-sort="weight">占总资产 <span class="sort-ind"></span></th>
-                <th class="num">目标区间</th>
-                <th>位置</th>
-                <th class="sortable" data-sort="status">状态 <span class="sort-ind"></span></th>
-              </tr>
-            </thead>
-            <tbody id="core-body"></tbody>
-          </table>
-        </div>
-        <div class="margin-foot">敞口 = <b>正股市值 + 期权多头市值</b>，即实际投进这个标的的资本。
-          期权多头按<b>市值</b>而不是名义计入（LEAPS call 按 strike×100 会虚报成几倍的仓位）；
-          卖方期权两边都不计 —— 卖 put 本身没投入资本（担保金已经算在现金里），
-          卖 call 压的是上面已经算过的正股的上涨空间。所以<b>只卖 put 的标的在这里是 0%</b>，
-          那是定义本身，不是漏算：被行权风险是另一个问题，风险闸门（卖 put 名义、组合保证金线、到期周 vs 现金）和「卖方到期日历」管它；
-          把卖 put 按 delta 折成正股的敞口，看上面的「Delta 敞口」。
-          区间照样按投入资本判，只有一个例外：<b>欠配的标的，如果卖 put 按 delta 折出的敞口加上现有仓位已经超过区间上限</b>，
-          不再标欠配，改标「卖 put 已折 X%」—— 卖 put 多半是收租、不打算接股，所以不算进投入资本，但那也不是还能加仓的意思。
-          分母是<b>当前账号</b>的总净值，切换账号这一列的数字会跟着变；「总账户」页签下算的是合并后的账。
-          区间规则本身是<b>全局共享</b>的一套，同一个 5% – 10% 分别套在每本账上 ——
-          所以一个标的只在另一个账号里持有时，这里会显示 0% 并打「本账号无持仓」。
-          目标区间的两端都是你自己填的百分比：下限留空按 0% 算（不报欠配），上限留空按 100% 算
-          （不报超上限）。<b>核心持仓</b>不参与区间判定（只决定风险闸门的非核心线算不算这只），在这里只是热力图上的白圈和这张表「按状态」排序时的优先级 ——
-          下限既然是填出来的，再拿一个勾选框把它关掉只会让人填了数字却等不到提醒。
-          排序：点「状态」或「占总资产」表头，再点一次反向。默认按状态，超上限、欠配排在前面；选哪种记在当前浏览器。
-          规则在右上角「核心持仓」里改，存在服务器上（<code>uploads/.position_settings.json</code>）。</div>
-      </section>
-
-      <!-- Allocation bar -->
-      <section class="panel">
-        <div class="panel-head">
-          <h2>资产配置</h2>
-          <span class="panel-note" id="alloc-note">现金 / 股票 / 期权多头 — 反映资本部署到哪里</span>
-        </div>
-        <div id="alloc-bar" class="alloc-bar"></div>
-        <div id="alloc-legend" class="alloc-legend"></div>
-      </section>
-
-      <!-- Cluster exposure -->
       <section class="panel" id="cluster-panel" hidden>
         <div class="panel-head">
           <h2>标的簇敞口</h2>
@@ -342,8 +270,7 @@
           未分组的标的归入「其他」，现金等价物（SGOV/BOXX）不计。占净值 ≥50% 黄 / ≥100% 红。</div>
       </section>
 
-      <!-- Holdings table -->
-      <section class="panel">
+      <section class="panel" id="stocks-panel">
         <div class="panel-head">
           <h2>股票持仓明细</h2>
           <span class="panel-note">按市值排序</span>
@@ -364,7 +291,6 @@
         </div>
       </section>
 
-      <!-- Options table -->
       <section class="panel" id="options-panel">
         <div class="panel-head">
           <h2>期权持仓</h2>
@@ -374,7 +300,7 @@
           <table class="holdings">
             <thead>
               <tr>
-                <th>合约</th><th>动作</th><th>观点</th>
+                <th>合约与方向</th>
                 <th class="num">行权价</th>
                 <th class="sortable" data-sort="expiry_ts">到期 <span class="sort-ind"></span></th>
                 <th class="num sortable" data-sort="abs_qty">张数 <span class="sort-ind"></span></th>
@@ -388,8 +314,70 @@
           </table>
         </div>
       </section>
+      </section>
 
-      <!-- Expiry calendar -->
+      <section class="workspace-view" data-page="risk" aria-label="风险与到期" hidden>
+        <div class="view-head"><h1>风险与到期</h1><div class="jump-links"><a href="#profit-panel">止盈提醒</a><a href="#expiry-panel">到期日历</a></div></div>
+      <section class="panel" id="risk-panel" hidden>
+        <div class="panel-head">
+          <h2 class="risk-title">
+            <button id="risk-toggle" class="risk-toggle" type="button"
+                    aria-expanded="true" aria-controls="risk-body" title="收起 / 展开">
+              <span class="risk-chevron" aria-hidden="true">▾</span>风险闸门
+            </button>
+            <span class="panel-note">下单前看一眼</span>
+          </h2>
+          <div class="risk-head-right">
+            <span class="panel-note" id="risk-note"></span>
+            <button id="risk-btn" class="ghost-btn risk-btn" type="button" disabled title="读取风险闸门设置中…">设置</button>
+          </div>
+        </div>
+        <!-- Collapsed, the panel keeps one line of verdict: folding the gate
+             away must not fold the alarm away with it. -->
+        <div class="risk-summary" id="risk-summary" hidden></div>
+        <div id="risk-body">
+          <div class="risk-verdict" id="risk-verdict"></div>
+          <!-- Folded: the cards above already name everything at a line. This
+               adds the figures still inside theirs, and the 合并 column. -->
+          <details class="risk-rules">
+            <summary>规则明细 <span class="muted">线内的比值、金额和合并列</span></summary>
+            <div class="table-wrap">
+              <table class="holdings risk-table" id="risk-table"></table>
+            </div>
+          </details>
+          <div class="margin-foot" id="risk-table-note"></div>
+          <div class="risk-sub-section" id="risk-cash" hidden></div>
+          <details class="risk-rules">
+            <summary>规则说明</summary>
+            <ul class="risk-legend" id="risk-legend"></ul>
+          </details>
+        </div>
+      </section>
+
+      <section class="panel" id="profit-panel" hidden>
+        <div class="panel-head">
+          <h2 class="risk-title">
+            <button id="profit-toggle" class="risk-toggle" type="button"
+                    aria-expanded="true" aria-controls="profit-body" title="收起 / 展开">
+              <span class="risk-chevron" aria-hidden="true">▾</span>止盈提醒
+            </button>
+            <span class="panel-note" id="profit-note"></span>
+          </h2>
+          <div class="risk-head-right">
+            <button id="target-btn" class="ghost-btn risk-btn" type="button" disabled title="读取目标价中…">目标价</button>
+          </div>
+        </div>
+        <div class="risk-summary" id="profit-summary" hidden></div>
+        <div id="profit-body">
+          <div class="profit-nudge" id="profit-nudge" hidden>
+            <span>这些杠杆 ETF 没有待触发的目标价：<b id="profit-nudge-list"></b></span>
+            <button id="profit-nudge-btn" class="ghost-btn risk-btn" type="button">去设置</button>
+          </div>
+          <div class="risk-verdict" id="profit-list"></div>
+          <div class="margin-foot">正股、ETF、call 按单笔持仓和账户判，盈利就是持仓表的「回报」，卖出的 call 按权利金算，put 暂不判。设了目标价的正股不走这条线：按收盘价判，到价后一直显示，直到这个账户减仓，或者在「目标价」里改掉、删掉这一档。只是提醒，不会下单，也不改风险闸门的结论；<span id="profit-threshold">10%</span> 线在风险闸门的「设置」里改。</div>
+        </div>
+      </section>
+
       <section class="panel" id="expiry-panel" hidden>
         <div class="panel-head">
           <h2>卖方到期日历</h2>
@@ -401,17 +389,55 @@
               <tr>
                 <th>到期周</th><th class="num">DTE</th><th>卖出合约</th>
                 <th class="num">张数</th><th class="num">权利金负债</th>
-                <th class="num">卖put名义</th><th class="num">ITM</th>
+                <th class="num">卖 put 名义</th>
+                <th class="num">累计名义</th><th id="coverage-heading">现金户覆盖</th><th class="num">ITM</th>
               </tr>
             </thead>
             <tbody id="expiry-body"></tbody>
           </table>
         </div>
-        <div class="margin-foot">只列卖出（空头）合约，按到期所在周分组。ITM 按报表当天的正股收盘价判定
+        <div class="margin-foot">合计列按到期周汇总所有卖方合约。卖 put 累计名义假设此前每周均被行权且接货后继续持有。
+          现金覆盖按户独立计算，显示当周及累计名义相对现金和等价物的比例。日期未知的合约另列，无法判断其先后顺序。ITM 按报表当天的正股收盘价判定
           （只有期权的标的用「Delta 敞口」从 Yahoo 取的收盘价），取不到价的合约计入「价?」。权利金负债 = 平仓需付的当前市值；卖put名义 = 全部被行权需接货的资金。</div>
       </section>
+      </section>
 
-      <!-- Dividends -->
+      <section class="workspace-view" data-page="review" aria-label="复盘" hidden>
+        <div class="view-head"><h1>复盘</h1><div class="jump-links"><a href="#weekly-panel">周复盘</a><a href="#dividends-panel">分红收入</a><a href="#ranking-panel">盈亏排行</a></div></div>
+      <section class="panel" id="nav-history-panel" hidden>
+        <div class="panel-head">
+          <h2>净值曲线</h2>
+          <span class="panel-note" id="nav-history-note"></span>
+        </div>
+        <div id="nav-chart" class="nav-chart"></div>
+        <div id="nav-stats" class="nav-stats"></div>
+        <div class="margin-foot">收益 / 回撤 / 波动按剔除出入金的 TWR 链计算（入金不算涨、出金不算跌）；
+          曲线本身画的是原始净值。窗口 = 报表期间，旧数据需重新「刷新 IBKR」后才有此面板。</div>
+      </section>
+
+      <section class="panel" id="weekly-panel" hidden>
+        <div class="panel-head">
+          <h2 id="weekly-title">周复盘</h2>
+          <span class="panel-note" id="weekly-note"></span>
+        </div>
+        <div class="weekly-summary" id="weekly-summary"></div>
+        <div class="dual-list">
+          <div>
+            <h3 class="up">赢家 Top 5</h3>
+            <div id="weekly-winners" class="weekly-bars"></div>
+          </div>
+          <div>
+            <h3 class="down">输家 Top 5</h3>
+            <div id="weekly-losers" class="weekly-bars"></div>
+          </div>
+        </div>
+        <div class="margin-foot">按标的合并该 ticker 的股票 + 全部期权腿：盈亏 = 浮动盈亏变化 + 已实现变化
+          （权利金衰减、roll、行权都计入），分红不计入。已实现变化取自滚动一年窗口：一年前平掉、
+          整行滑出窗口的合约已自动剔除；但仍在交易的标的若约一年前同一周有大额平仓，仍会失真。
+          价格列只对持有正股的标的显示。快照在每次刷新/上传时自动留存，对比基线取 5–16 天前
+          最接近 7 天的一份。</div>
+      </section>
+
       <section class="panel" id="dividends-panel" hidden>
         <div class="panel-head">
           <h2>分红收入</h2>
@@ -437,6 +463,7 @@
 
           <div class="div-chart" id="div-chart"></div>
           <div class="div-chart-note" id="div-chart-note"></div>
+          <details class="risk-rules"><summary>成本股息率与分红口径</summary>
           <div class="div-legend">
             成本股息率 = 本期实收<b>每股</b>股息 ÷ <b>每股</b>平均成本，再按持有天数<b>年化</b>
             —— 分子分母都是每股，期间加减仓不影响；年化后不同持有期的标的才能横向比。
@@ -448,6 +475,7 @@
             <span class="muted">*</span> 含代付股息(PIL)，IBKR 不报每股费率，实际略高于显示值。
             注意分母是<b>你的成本价</b>不是现价，跟 screener 上的市场股息率不是一回事。
           </div>
+        </details>
 
           <div class="table-wrap" style="margin-top:18px">
             <table class="holdings">
@@ -467,28 +495,7 @@
         </div>
       </section>
 
-      <!-- 13F superinvestor overlay -->
-      <section class="panel" id="f13-panel">
-        <div class="panel-head">
-          <h2>13F 对照</h2>
-          <div class="seg-toggle" id="f13-mode">
-            <button data-mode="holdings" class="active">你的持仓</button>
-            <button data-mode="gaps">机构在买 · 你没有</button>
-            <button data-mode="exits">机构在清 · 你持有</button>
-          </div>
-        </div>
-        <div class="panel-note" id="f13-note" style="margin-bottom:12px"></div>
-        <div class="table-wrap">
-          <table class="holdings">
-            <thead id="f13-head"></thead>
-            <tbody id="f13-body"></tbody>
-          </table>
-        </div>
-        <div class="margin-foot" id="f13-foot"></div>
-      </section>
-
-      <!-- Realized perf -->
-      <section class="panel">
+      <section class="panel" id="ranking-panel">
         <div class="panel-head">
           <h2>盈亏 Top 标的</h2>
           <div class="seg-toggle" id="rank-mode">
@@ -510,6 +517,31 @@
           </div>
         </div>
       </section>
+      </section>
+
+      <section class="workspace-view" data-page="research" aria-label="研究" hidden>
+        <div class="view-head"><h1>研究</h1></div>
+      <section class="panel" id="f13-panel">
+        <div class="panel-head">
+          <h2>13F 对照</h2>
+          <div class="seg-toggle" id="f13-mode">
+            <button data-mode="holdings" class="active">你的持仓</button>
+            <button data-mode="gaps">机构在买 · 你没有</button>
+            <button data-mode="exits">机构在清 · 你持有</button>
+          </div>
+        </div>
+        <div class="panel-note" id="f13-note" style="margin-bottom:12px"></div>
+        <div class="table-wrap">
+          <table class="holdings">
+            <thead id="f13-head"></thead>
+            <tbody id="f13-body"></tbody>
+          </table>
+        </div>
+        <details class="risk-rules"><summary>13F 披露范围与指标说明</summary>
+          <div class="margin-foot" id="f13-foot"></div>
+        </details>
+      </section>
+      </section>
     </section>
   </main>
 
@@ -521,7 +553,7 @@
       </div>
       <div class="modal-note">
         列出所有正股 + 期权持仓的标的。<b>仓位区间</b>=该标的<b>投入资本</b>（正股市值 + 期权多头市值）
-        占全部账户总净值的目标区间，两个框都能随便填数字（支持小数）。
+        占当前视图总净值的目标区间，两个框都能随便填数字（支持小数）。
         <b>下限留空 = 0%</b>（不报欠配）、<b>上限留空 = 100%</b>（不报超上限），两个都空 = 不参与提醒。
         <b>核心持仓</b>是个标记（热力图上的白圈 + 排序），不影响区间判定 —— 下限填了多少就是多少；没勾的标的要过风险闸门的非核心线。
         <br>标的列出的是<b>所有账号</b>持有的（规则全局共享），后面的百分比是<b>当前账号</b>的。
