@@ -466,8 +466,11 @@ function riskVerdict(judge, dd, pm, cashWeeks, cfg, stops) {
   const breaker = riskBreaker(dd, cfg);
   const cashShort = (cashWeeks || []).filter(w => w.over).length;
   const pmLevel = pm ? pm.level : "ok";
-  const putStops = stops ? stops.putHits.filter(p => p.level === "red").length : 0;
-  const putWarns = stops ? stops.putHits.length - putStops : 0;
+  // Contracts, not rows: one row can be several, and the texts say 张.
+  const contractsAt = (lvl) => (stops ? stops.putHits : [])
+    .reduce((n, p) => p.level === lvl ? n + p.qty : n, 0);
+  const putStops = contractsAt("red");
+  const putWarns = contractsAt("amber");
   const stockDrops = stops ? stops.stockHits.length : 0;
   const noncoreOver = judge.noncore.filter(n => n.over).length;
   return {
@@ -536,6 +539,20 @@ function riskAccountLabel(id, cfg) {
   return label ? `${label} ${maskAccountId(id)}` : maskAccountId(id);
 }
 
+// A missing section does not mean an empty book or zero cash flows. Old
+// snapshots have no data_quality flag, so only explicit gaps disable checks.
+function riskCoverage(accounts) {
+  const missing = field => accounts.some(a => a.data_quality?.[field] === false);
+  const positions = !missing("positions_complete");
+  const flows = !missing("flows_complete");
+  const nav = !missing("nav_present");
+  const gaps = [];
+  if (!positions) gaps.push("持仓不完整，持仓风险未判");
+  if (!flows) gaps.push("缺少出入金流水，回撤未判");
+  if (!nav) gaps.push("缺少净值，净值相关规则未判");
+  return { positions, flows, nav, gaps };
+}
+
 function renderRiskGate() {
   const panel = $("risk-panel");
   const accounts = currentDataRef.allAccounts || {};
@@ -546,9 +563,6 @@ function renderRiskGate() {
   const scope = riskScope(all, currentDataRef.selected);
   const ids = scope.ids;
   const cfg = riskConfig(currentDataRef.riskSettings, currentDataRef.positionSettings);
-  // Prices stay pooled across every account even with one on screen: a spot
-  // is a market fact, and a LEAP held here may be priced by stock held there.
-  const book = buildPriceBook(accounts);
   const todayTs = Date.now();
   const plans = currentDataRef.profitTargets;
   const levered = plans && Array.isArray(plans.levered) ? plans.levered : PROFIT_LEVERED;
@@ -560,33 +574,47 @@ function renderRiskGate() {
     : "目标价读取失败，刷新页面重试";
   const cols = ids.map(id => {
     const a = accounts[id];
-    const b = riskBook(a, cfg, book);
+    const coverage = riskCoverage([a]);
+    const { positions, flows, nav, gaps } = coverage;
+    const book = buildPriceBook(accounts, id);
+    const holdings = positions ? a : { nav: a.nav, options: [], stocks: [] };
+    const b = riskBook(holdings, cfg, book);
+    if (!nav) b.nav = 0;
     const kind = (cfg.accounts[id] || {}).kind || null;
     const judge = riskJudge(b, cfg);
-    const dd = riskDrawdown(a.nav_history, a.cash_flows, cfg.drawdown_days);
+    const dd = flows && nav ? riskDrawdown(a.nav_history, a.cash_flows, cfg.drawdown_days) : null;
+    if (Object.keys(a.data_quality || {}).length && flows && nav && !dd) {
+      gaps.push("净值历史不足，回撤未判");
+    }
+    const unparsed = positions ? b.unparsed : (a.options || []).reduce((n, o) =>
+      o.quantity < 0 && (!(o.strike > 0) || !["C", "P"].includes(o.right)) ? n - o.quantity : n, 0);
+    if (unparsed) gaps.push(`${unparsed} 张卖出合约未判`);
     const pm = kind === "pm" ? riskPmBuffer(b.nav, cfg.pm_floor, cfg.pm_warn) : null;
-    const weeks = kind === "cash" ? riskCashWeeks(a.options, book, todayTs, b.cashLike) : null;
-    const stops = riskUnderwater(a, cfg);
-    const targets = riskTargets(a, id, plans, currentDataRef.targetProgress, levered);
+    const weeks = kind === "cash" && positions && nav
+      ? riskCashWeeks(a.options, book, todayTs, b.cashLike) : null;
+    const stops = riskUnderwater(holdings, cfg);
+    const targets = riskTargets(holdings, id, plans, currentDataRef.targetProgress, levered);
+    const verdict = riskVerdict(judge, dd, pm, weeks, cfg, stops);
+    const summary = verdict.level === "ok" && gaps.length ? [] : [riskBrief(verdict, cfg)];
+    if (gaps.length && verdict.level === "ok") verdict.level = "amber";
     return { id, label: riskAccountLabel(id, cfg), kind, book: b, judge, dd, pm, weeks, stops,
-             targets, profits: riskProfits(a, cfg, targets.active),
-             verdict: riskVerdict(judge, dd, pm, weeks, cfg, stops) };
+             targets, profits: riskProfits(holdings, cfg, targets.active), coverage,
+             verdict, brief: [...summary, ...gaps].join(" · ") };
   });
   if (scope.merged) {
     const merged = mergeAccounts(accounts);
     const b = mergeRiskBooks(cols.map(c => c.book));
+    const coverage = riskCoverage(Object.values(accounts));
+    const dd = coverage.flows && coverage.nav
+      ? riskDrawdown(merged.nav_history, merged.cash_flows, cfg.drawdown_days) : null;
     cols.push({ id: "ALL", label: "合并", kind: null, book: b, judge: riskJudge(b, cfg),
-                dd: riskDrawdown(merged.nav_history, merged.cash_flows, cfg.drawdown_days),
-                merged: true });
+                dd, coverage, merged: true });
   }
   const accountCols = cols.filter(c => !c.merged);
 
   // A gate read before an order has to say how old its numbers are: these are
   // the last statement's closes, not live prices.
-  const asOfs = [...new Set(ids.map(id => {
-    const h = accounts[id].nav_history || [];
-    return h.length ? h[h.length - 1].date : "";
-  }).filter(Boolean))].sort();
+  const asOfs = [...new Set(ids.map(id => deltaAsOf(accounts[id])).filter(Boolean))].sort();
   const asOf = asOfs.length ? `数据截至 ${asOfs.map(fmtMD).join(" / ")} 收盘 · ` : "";
   const settingsError = currentDataRef.riskSettingsError;
   const unkinded = accountCols.filter(c => !c.kind).length;
@@ -686,7 +714,8 @@ function renderProfitPanel(cols, cfg) {
   const lines = (c) => c.profits.reduce((s, p) => s + p.rows.length, 0);
   const hits = (c) => c.targets.groups.reduce((s, g) => s + g.hits, 0);
   const fell = (c) => c.targets.groups.some(g => g.fell);
-  const brief = (c) => [hits(c) && `${hits(c)} 档到价`, lines(c) && `${lines(c)} 笔到线`]
+  const brief = (c) => !c.coverage.positions ? "持仓不完整，止盈未判"
+    : [hits(c) && `${hits(c)} 档到价`, lines(c) && `${lines(c)} 笔到线`]
     .filter(Boolean).join(" · ") || "没有持仓到线";
   const tone = (c) => (fell(c) ? "amber" : hits(c) || lines(c) ? "up" : "muted");
   const known = cols.every(c => c.targets.known);
@@ -704,7 +733,7 @@ function renderProfitPanel(cols, cfg) {
       + `</div>`;
   }).join("");
   $("profit-summary").innerHTML = cols.map(c =>
-    `<span class="risk-sum ${fell(c) ? "amber" : "ok"}">◎ <b>${esc(c.label)}</b>：${brief(c)}</span>`).join("");
+    `<span class="risk-sum ${fell(c) || !c.coverage.positions ? "amber" : "ok"}">◎ <b>${esc(c.label)}</b>：${brief(c)}</span>`).join("");
 }
 
 function renderRiskVerdict(cols, cfg) {
@@ -763,6 +792,7 @@ function renderRiskVerdict(cols, cfg) {
         c.stops.stockHits.map(s => [s.u, fmtPct(s.ret, 1),
           `成本价 ${fmtMoney(s.cost, 2)}，现价 ${fmtMoney(s.price, 2)}`])));
     }
+    for (const gap of c.coverage.gaps) alerts.push(riskAlertHtml("amber", gap));
     const clear = alerts.length || groups.length ? "" : ` <span class="up">全部在线内</span>`;
     const icon = v.level === "red" ? "⛔" : v.level === "amber" ? "⚠" : "✓";
     const kind = c.kind ? ` <span class="muted">${RISK_KIND_LABEL[c.kind] || ""}</span>` : "";
@@ -779,7 +809,7 @@ function renderRiskVerdict(cols, cfg) {
   $("risk-summary").innerHTML = cols.map(c => {
     const icon = c.verdict.level === "red" ? "⛔" : c.verdict.level === "amber" ? "⚠" : "✓";
     return `<span class="risk-sum ${c.verdict.level}">${icon} <b>${esc(c.label)}</b>：`
-      + `${riskBrief(c.verdict, cfg)}</span>`;
+      + `${esc(c.brief)}</span>`;
   }).join("");
 }
 
@@ -794,9 +824,11 @@ function renderRiskTable(cols, cfg) {
     `<td class="num muted${on(c)}"${tip ? ` title="${esc(tip)}"` : ""}>${text}</td>`;
   const row = (label, line, cells) =>
     `<tr><th scope="row">${label}</th>${cells.join("")}<td class="risk-line">${line}</td></tr>`;
+  const exposure = fn => cols.map(c => c.coverage.positions && c.coverage.nav
+    ? fn(c) : blank(c, "未判", "持仓或净值不完整"));
 
   const rows = [];
-  rows.push(row("卖 put 名义 ÷ 净值", `≤ ${fmtX(cfg.put_nav_max)}`, cols.map(c => {
+  rows.push(row("卖 put 名义 ÷ 净值", `≤ ${fmtX(cfg.put_nav_max)}`, exposure(c => {
     const p = c.judge.put;
     if (p.ratio == null) return blank(c);
     return cell(c, fmtX(p.ratio), p.over ? "down" : "",
@@ -804,14 +836,14 @@ function renderRiskTable(cols, cfg) {
       `卖 put 名义 ${fmtMoney(p.notional)} ÷ 净值 ${fmtMoney(c.judge.nav)}`);
   })));
   cfg.watch.forEach((u, i) => {
-    rows.push(row(`${esc(u)} 卖 put ÷ 净值`, `≤ ${fmtX(cfg.single_put_nav_max)}`, cols.map(c => {
+    rows.push(row(`${esc(u)} 卖 put ÷ 净值`, `≤ ${fmtX(cfg.single_put_nav_max)}`, exposure(c => {
       const w = c.judge.watch[i];
       if (!w || !w.notional) return blank(c, "无");
       return cell(c, fmtX(w.ratio), w.over ? "down" : "", fmtK(w.notional));
     })));
   });
   rows.push(row(cfg.watch.length ? "其余单标的 卖 put 最大" : "单标的 卖 put 最大",
-    `≤ ${fmtX(cfg.single_put_nav_max)}`, cols.map(c => {
+    `≤ ${fmtX(cfg.single_put_nav_max)}`, exposure(c => {
       const [top, ...rest] = c.judge.single;
       if (!top) return blank(c, "无");
       const more = rest.filter(r => r.over);
@@ -821,7 +853,7 @@ function renderRiskTable(cols, cfg) {
         : fmtK(top.notional);
       return cell(c, `${esc(top.u)} ${fmtX(top.ratio)}`, top.over ? "down" : "", sub);
     })));
-  rows.push(row("非核心行权后最大", `≤ ${fmtPct(cfg.noncore_assigned_max, 0)} 或只开 1 张`, cols.map(c => {
+  rows.push(row("非核心行权后最大", `≤ ${fmtPct(cfg.noncore_assigned_max, 0)} 或只开 1 张`, exposure(c => {
     if (!cfg.core) return blank(c, "—", "核心持仓没读到");
     // Per account: two accounts holding one contract each are both within it.
     if (c.merged) return blank(c, "—", "按账户判：只开 1 张是每户自己的");
@@ -833,7 +865,7 @@ function renderRiskTable(cols, cfg) {
       more ? `另 ${more} 只超线` : fmtK(top.total),
       `现有仓位 ${fmtMoney(top.held)} + 卖 put 名义 ${fmtMoney(top.put)}`);
   })));
-  rows.push(row("AI 硬件簇 ÷ 净值", `≤ ${fmtX(cfg.cluster_nav_max)}`, cols.map(c => {
+  rows.push(row("AI 硬件簇 ÷ 净值", `≤ ${fmtX(cfg.cluster_nav_max)}`, exposure(c => {
     const k = c.judge.cluster;
     if (k.ratio == null) return blank(c);
     if (!k.total) return blank(c, "无");
@@ -846,6 +878,7 @@ function renderRiskTable(cols, cfg) {
     rows.push(row(`距组合保证金线 ${fmtK(cfg.pm_floor)}`,
       `缓冲 < ${fmtPct(cfg.pm_warn, 0)} 黄 · 破线红`, cols.map(c => {
         if (c.kind !== "pm") return blank(c, "—", c.merged ? "按账户判" : "不是组合保证金户");
+        if (!c.coverage.nav) return blank(c, "未判", "缺少净值");
         const p = c.pm;
         if (!p) return blank(c);
         const tone = p.level === "red" ? "down" : p.level === "amber" ? "amber" : "";
@@ -856,7 +889,8 @@ function renderRiskTable(cols, cfg) {
   rows.push(row(`近 ${cfg.drawdown_days} 个交易日回撤`,
     `≤ −${fmtPct(cfg.drawdown_stop, 0)} 停卖 put · ≤ −${fmtPct(cfg.drawdown_halt, 0)} 只减不加`,
     cols.map(c => {
-      if (!c.dd) return blank(c, "—", "净值序列不足 5 个点");
+      if (!c.coverage.flows || !c.coverage.nav) return blank(c, "未判", "净值或出入金流水不完整");
+      if (!c.dd) return blank(c, "未判", "净值序列不足 5 个点");
       const step = riskBreaker(c.dd, cfg);
       const peak = c.dd.peakDate === c.dd.lastDate ? "在窗口高点" : `高点 ${fmtMD(c.dd.peakDate)}`;
       return cell(c, c.dd.dd < -0.0005 ? fmtPct(c.dd.dd, 1) : "0%", step ? "down" : "", peak,
@@ -870,7 +904,7 @@ function renderRiskTable(cols, cfg) {
 
   const unparsed = cols.filter(c => !c.merged).reduce((s, c) => s + c.judge.unparsed, 0);
   $("risk-table-note").textContent = unparsed
-    ? `${unparsed} 张卖出合约读不出行权价/方向，未计入名义 —— 实际比显示的高` : "";
+    ? `${unparsed} 张卖出合约读不出行权价或方向，未计入名义。请核对期权持仓。` : "";
 }
 
 function renderRiskCash(cols) {
@@ -878,6 +912,7 @@ function renderRiskCash(cols) {
   const cash = cols.filter(c => c.kind === "cash");
   el.hidden = !cash.length;
   el.innerHTML = cash.map(c => {
+    if (!c.weeks) return `<h3>${esc(c.label)} · 现金户：持仓或净值不完整，到期周未判</h3>`;
     const weeks = c.weeks || [];
     const head = `<h3>${esc(c.label)} · 现金户：到期周卖 put 名义 vs 现金 + BOXX `
       + `<span class="muted">${fmtMoney(c.book.cashLike)}</span></h3>`;

@@ -174,7 +174,7 @@ function mergeAccounts(accounts) {
     }
   }
   // nav.twr stays 0 → render() falls through to the money-multiplier branch.
-  nav.money_multiplier = mmIn > 0 ? {
+  nav.money_multiplier = mmIn > 0 && list.every(a => a.nav.money_multiplier) ? {
     gross_in: mmIn,
     net_gain: mmGain,
     period_return: mmGain / mmIn,
@@ -512,6 +512,10 @@ function mergeAccounts(accounts) {
   return {
     account: { Account: "ALL" },
     statement: { Period: periods.length === 1 ? periods[0] : periods.join(" / ") },
+    data_quality: {
+      flows_complete: list.every(a => a.data_quality?.flows_complete !== false),
+      positions_complete: list.every(a => a.data_quality?.positions_complete !== false),
+    },
     nav, stocks, options, dividends, cost_history, nav_history, cash_flows,
     performance: {
       realized_total: realizedTotal,
@@ -567,6 +571,7 @@ function renderSelected() {
 
 async function loadPortfolio() {
   const res = await fetch("/api/portfolio");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const payload = await res.json();
   if (payload.empty) {
     $("empty").hidden = false;
@@ -642,12 +647,13 @@ function render(data) {
   // KPIs
   $("kpi-nav").textContent = fmtMoney(totalNav);
   const twrEl = $("kpi-twr");
-  // Preference: TWR (official, only present in legacy Activity Statement
-  // uploads) → annualized money multiplier (computed from Flex cash flows).
+  // A reported 0% is a real TWR. A missing ledger only invalidates our
+  // derived returns, not a return explicitly supplied by IBKR.
   // IRR is kept on the data but not displayed — it overweights early
   // deposits and tends to print misleadingly high numbers when the account
   // ramped up mid-period.
-  const mm = nav.money_multiplier;
+  const flowsKnown = data.data_quality?.flows_complete !== false;
+  const mm = flowsKnown ? nav.money_multiplier : null;
   // Both branches are scoped to the statement period, so both carry the
   // window in the label. Single accounts read it off statement.Period.
   // The merged view must NOT: mergeAccounts() joins differing periods into
@@ -661,14 +667,18 @@ function render(data) {
   const span = fmtSpan(spanDays, !fixedWindow);
   const suffix = span ? `（${span}）` : "";
   const scopeHint = `${span ? span + "，" : ""}按报表期间计算，非开户至今`;
-  if (nav.twr) {
+  if (nav.twr_available ?? !!nav.twr) {
     twrEl.textContent = `时间加权收益率 ${fmtPct(nav.twr, 2)}${suffix}`;
     twrEl.title = `${scopeHint} · 报表期间 ${period || "—"}`;
     twrEl.hidden = false;
-  } else if (mm && mm.annualized != null) {
+  } else if (mm && Number.isFinite(mm.annualized)) {
     twrEl.textContent = `年化回报率 ${fmtPct(mm.annualized, 1)}${suffix}`;
     twrEl.title = `${scopeHint} · `
       + `期间净入金 ${fmtMoney(mm.gross_in)} · 净收益 ${fmtMoney(mm.net_gain)} · ${mm.days} 天`;
+    twrEl.hidden = false;
+  } else if (!flowsKnown) {
+    twrEl.textContent = "资金流水不完整，收益率未计算";
+    twrEl.title = "请在 Flex 报表中加入 Statement of Funds";
     twrEl.hidden = false;
   } else {
     twrEl.hidden = true;
@@ -698,7 +708,7 @@ function render(data) {
 
   // YTD P&L (flow-stripped). Hidden tile, not a fake $0, when there's no
   // usable NAV series (legacy Activity Statement uploads).
-  const ytd = acct === "ALL"
+  const ytd = !flowsKnown ? null : acct === "ALL"
     ? ytdMerged(Object.values(currentDataRef.allAccounts || {}))
     : ytdStats(data.nav_history, data.cash_flows);
   const ytdCard = $("kpi-ytd-card");
@@ -823,17 +833,12 @@ const MARK_ITM_RATIO = 0.10;
 // Two price books, because there are two questions, and one book answering
 // both is how the take-profit modal came to call an option-only SOXL 未设:
 //
-//   stockMarks      the statements' own stock marks, pooled across accounts
-//                   (a price is a market fact, so U22's shares price U17's
-//                   puts). A name is in here IF AND ONLY IF some account holds
+//   stockMarks      the statements' own stock marks, pooled across accounts.
+//                   A name is in here IF AND ONLY IF some account holds
 //                   its shares — "is this held, and at what close?", which is
 //                   what the take-profit modal asks.
-//   buildPriceBook  stockMarks, then for names held only through options the
-//                   statement-date close the delta panel fetched
-//                   (fetchedCloses) — for panels that want a spot for every
-//                   underlying (expiry calendar ITM, risk gate LEAP notional).
-//                   Until that lands, or if it fails, such a name isn't here
-//                   either and those panels fall back to their estimates.
+//   buildPriceBook  pass an account id to price its options on its statement
+//                   date. Only other statements for the same day can help.
 function stockMarks(accounts) {
   const px = {};
   for (const a of Object.values(accounts || {})) {
@@ -844,7 +849,21 @@ function stockMarks(accounts) {
   return px;
 }
 
-function buildPriceBook(accounts) {
+function buildPriceBook(accounts, id) {
+  if (id != null) {
+    const a = accounts[id];
+    const dayOf = key => deltaAsOf(accounts[key]);
+    const day = dayOf(id);
+    if (!day) return stockMarks({ [id]: a });
+    const price = deltaPricer(accounts, currentDataRef.underlyingCloses?.closes, day, dayOf);
+    const px = {};
+    for (const o of a.options || []) {
+      const mark = price(o.underlying);
+      if (mark) px[o.underlying] = mark.px;
+    }
+    return px;
+  }
+  // Legacy undated lookup. Never use this across dated option positions.
   const px = stockMarks(accounts);
   for (const [sym, c] of Object.entries(fetchedCloses())) {
     if (!(sym in px)) px[sym] = c.close;
@@ -1161,6 +1180,7 @@ function ytdStats(navHistory, flows, upTo = "") {
 // 11-18 and another stuck at 11-12 don't get added as if they were the same
 // day. The tile flags the cut (staleUntil) instead of silently going stale.
 function ytdMerged(accounts) {
+  if ((accounts || []).some(a => a.data_quality?.flows_complete === false)) return null;
   const latest = (accounts || []).map(a => ytdStats(a.nav_history, a.cash_flows));
   if (!latest.length || latest.some(y => !y)) return null;
   const common = latest.map(y => y.lastDate).reduce((a, b) => (a < b ? a : b));
@@ -1213,7 +1233,8 @@ function renderWeekly(data, accounts, selected) {
     if (d) {
       // Per account, against that account's own window: baselines can differ
       // by a day or two in the merged view.
-      d.netFlow = netFlowBetween(a.cash_flows, d.baseDate, d.liveDate);
+      d.netFlow = a.data_quality?.flows_complete === false
+        ? null : netFlowBetween(a.cash_flows, d.baseDate, d.liveDate);
       diffs.push(d);
     } else if ((a.snapshots || []).length) fresh++;
   }
@@ -1296,7 +1317,8 @@ function renderWeekly(data, accounts, selected) {
   // into the period-return stat that the NAV panel just stopped printing.
   const slice = allDiffed
     ? fundedSeries(data.nav_history).filter(p => p.date >= baseDates[0]) : [];
-  const st = allDiffed ? navStats(slice, data.cash_flows || []) : null;
+  const flowsKnown = diffs.every(d => d.netFlow !== null);
+  const st = allDiffed && flowsKnown ? navStats(slice, data.cash_flows || []) : null;
   // The stat's real window can be NARROWER than the one the note names, on
   // both ends: the trim starts it later (exactly the freshly-funded case
   // above), and in the ALL view the merged history is end-truncated at the
@@ -1317,7 +1339,8 @@ function renderWeekly(data, accounts, selected) {
   const navDelta = navNow - navBase;
   const netFlow = diffs.reduce((s, d) => s + d.netFlow, 0);
   $("weekly-summary").innerHTML =
-    weeklyNavStats(navDelta, netFlow)
+    (flowsKnown ? weeklyNavStats(navDelta, netFlow)
+      : `<span class="nav-stat">净值变化 ${fmtMoney(navDelta)}（流水不完整，未剔除出入金）</span>`)
     + (st ? `<span class="nav-stat"><span class="muted">${stLabel}</span> `
       + `<b class="${st.periodReturn >= 0 ? "up" : "down"}">${st.periodReturn >= 0 ? "+" : ""}`
       + `${fmtPct(st.periodReturn, 2)}</b></span>` : "")
@@ -1473,7 +1496,9 @@ function parseExpiryTs(s) {
   if (!m) return null;
   const mon = _EXPIRY_MON[m[2]];
   if (!mon) return null;
-  return Date.UTC(2000 + Number(m[3]), mon - 1, Number(m[1]));
+  // Date.UTC rolls 31FEB over into March: that is not an expiry date.
+  const stamp = Date.UTC(2000 + Number(m[3]), mon - 1, Number(m[1]));
+  return new Date(stamp).getUTCDate() === Number(m[1]) ? stamp : null;
 }
 
 const DAY_MS = 86400000;
@@ -1498,7 +1523,7 @@ function groupExpiries(options, priceBook, todayTs) {
     b.contracts += qty;
     b.premium += Math.abs(o.value || 0);
     if (o.right === "P" && o.strike > 0) b.putNotional += o.strike * qty * mult;
-    const spot = priceBook[o.underlying];
+    const spot = typeof priceBook === "function" ? priceBook(o) : priceBook[o.underlying];
     if (spot > 0 && o.strike > 0 && (o.right === "P" || o.right === "C")) {
       const itm = o.right === "P" ? spot < o.strike : spot > o.strike;
       if (itm) b.itm += qty;
@@ -1513,11 +1538,12 @@ function groupExpiries(options, priceBook, todayTs) {
       // data does not support. Flagged separately from confirmed ITM because
       // it is inferred from price, not measured against spot.
       const markPerShare = Math.abs(o.value || 0) / (qty * mult);
-      if (o.strike > 0 && markPerShare > MARK_ITM_RATIO * o.strike) {
+      if ((o.right === "C" || o.right === "P") && o.strike > 0 && markPerShare > MARK_ITM_RATIO * o.strike) {
         b.likelyItm += qty;
       }
     }
-    b.items.push(`${o.underlying} ${o.strike || "?"}${o.right || "?"} ×${qty}`);
+    const owner = o._expiryOwner ? `${o._expiryOwner} · ` : "";
+    b.items.push(`${owner}${o.underlying} ${o.strike || "?"}${o.right || "?"} ×${qty}`);
   }
   // DTE counts calendar days, so compare dates, not instants: expiries sit
   // at UTC midnight while todayTs is a local "now" — in UTC+ timezones
@@ -1537,8 +1563,20 @@ function groupExpiries(options, priceBook, todayTs) {
 
 function renderExpiries(data, accounts) {
   const panel = $("expiry-panel");
-  const book = buildPriceBook(accounts);
-  const weeks = groupExpiries(data.options || [], book, Date.now());
+  // Merging before pricing loses the contract's statement date. Tag a copy
+  // of each row for this view only, so switching back to one account is clean.
+  const selected = currentDataRef.selected || data.account?.Account;
+  const ids = selected && selected !== "ALL" && accounts[selected]
+    ? [selected] : Object.keys(accounts).sort();
+  const merged = ids.length > 1;
+  const options = ids.flatMap(id => {
+    const book = buildPriceBook(accounts, id);
+    const options = merged ? accounts[id].options : data.options;
+    return (options || []).map(o => ({
+      ...o, _expiryOwner: merged ? maskAccountId(id) : "", _spot: book[o.underlying],
+    }));
+  });
+  const weeks = groupExpiries(options, o => o._spot, Date.now());
   if (!weeks.length) { panel.hidden = true; return; }
   panel.hidden = false;
 
@@ -1569,7 +1607,7 @@ function renderExpiries(data, accounts) {
               + `权利金已超行权价的 ${fmtPct(MARK_ITM_RATIO, 0)}，几乎不可能是纯时间价值">`
               + `<b>可能 ${w.likelyItm}</b></span>`
             : "",
-          `<span class="muted" title="组合里没有该标的正股，报表当天的收盘价也还没取到（或取价失败），判定不了价内外">`
+          `<span class="muted" title="缺少报表当日收盘价、方向或行权价，无法判断价内外">`
             + `价? ${w.unpriced}</span>`,
         ].filter(Boolean).join(" · ")
       : (w.itm ? `<span class="down"><b>${w.itm}</b></span>` : "0");
@@ -1577,7 +1615,7 @@ function renderExpiries(data, accounts) {
     tr.innerHTML = `
       <td><b>${weekLabel(w)}</b></td>
       <td class="num">${w.dte == null ? "—" : w.dte}</td>
-      <td class="expiry-items">${w.items.join(" · ")}</td>
+      <td class="expiry-items">${w.items.map(esc).join(" · ")}</td>
       <td class="num">${w.contracts}</td>
       <td class="num">${fmtMoney(w.premium, 0)}</td>
       <td class="num">${w.putNotional ? fmtMoney(w.putNotional, 0) : "—"}</td>
@@ -1677,7 +1715,11 @@ function navStats(series, flows) {
 function renderNavHistory(data) {
   const panel = $("nav-history-panel");
   const series = fundedSeries(data.nav_history);
-  const stats = navStats(series, data.cash_flows || []);
+  const flowsKnown = data.data_quality?.flows_complete !== false;
+  const levels = series.map(p => p.total);
+  const stats = flowsKnown ? navStats(series, data.cash_flows || [])
+    : series.length < 5 ? null : { first: series[0], last: series.at(-1),
+      low: Math.min(...levels), high: Math.max(...levels) };
   if (!stats) { panel.hidden = true; return; }
   panel.hidden = false;
 
@@ -1699,6 +1741,10 @@ function renderNavHistory(data) {
         vector-effect="non-scaling-stroke"></polyline>
     </svg>`;
 
+  if (!flowsKnown) {
+    $("nav-stats").textContent = "仅展示净值。资金流水不完整，回撤、收益和波动率未计算。";
+    return;
+  }
   const chip = (label, val, cls = "", note = "") =>
     `<span class="nav-stat"><span class="muted">${label}</span> <b class="${cls}">${val}</b>`
     + (note ? ` <span class="muted">${note}</span>` : "") + `</span>`;
@@ -2268,6 +2314,10 @@ function renderTreemap(stocks) {
     el.innerHTML = '<div class="muted" style="padding:30px">无股票持仓</div>';
     return;
   }
+  if (typeof d3 === "undefined") {
+    el.textContent = "持仓地图加载失败，可查看下方持仓明细。";
+    return;
+  }
   const rect = el.getBoundingClientRect();
   const w = rect.width, h = rect.height || 480;
 
@@ -2450,22 +2500,24 @@ function renderOptions(options) {
   for (const o of enriched) {
     const isBuy = o.quantity > 0;
     const isCall = o.right === "C";
+    const known = isCall || o.right === "P";
     // Action: buy/sell × call/put
-    const actionLabel = (isBuy ? "买入" : "卖出") + (isCall ? "看涨" : "看跌");
+    const actionLabel = (isBuy ? "买入" : "卖出") + (known ? (isCall ? "看涨" : "看跌") : "");
     const actionClass = isBuy ? "tag-long" : "tag-short";
     // Market bias: long call & short put = bullish; short call & long put = bearish
     const isBullish = (isBuy && isCall) || (!isBuy && !isCall);
-    const biasLabel = isBullish ? "看多" : "看空";
-    const biasClass = isBullish ? "tag-bull" : "tag-bear";
-    const rightTag = isCall ? `<span class="tag tag-call">CALL</span>` : `<span class="tag tag-put">PUT</span>`;
+    const biasLabel = !known ? "—" : isBullish ? "看多" : "看空";
+    const biasClass = !known ? "muted" : isBullish ? "tag-bull" : "tag-bear";
+    const rightTag = !known ? `<span class="tag amber">方向未识别</span>`
+      : isCall ? `<span class="tag tag-call">CALL</span>` : `<span class="tag tag-put">PUT</span>`;
     // Premium cash-flow direction: buy = paid (付), sell = received (收)
     const flowTag = isBuy ? `<span class="tag tag-flow-out">付</span>` : `<span class="tag tag-flow-in">收</span>`;
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td><b>${o.underlying}</b> ${rightTag}</td>
+      <td><b>${esc(o.underlying || o.symbol || "—")}</b> ${rightTag}</td>
       <td><span class="tag ${actionClass}">${actionLabel}</span></td>
       <td><span class="tag ${biasClass}">${biasLabel}</span></td>
-      <td class="num">${o.strike ? "$" + o.strike : "—"}</td>
+      <td class="num">${o.strike > 0 ? "$" + esc(o.strike) : '<span class="amber">未识别</span>'}</td>
       <td>${o.expiry_fmt}</td>
       <td class="num">${o.quantity}</td>
       <td class="num">${fmtMoney(Math.abs(o.cost_basis), 0)} ${flowTag}</td>
@@ -2909,7 +2961,7 @@ function fmtElapsed(sec) {
 
 function reportRefreshOutcome(last) {
   const ok = (last.results || []).filter(r => r.ok);
-  const failed = (last.results || []).filter(r => !r.ok);
+  const failed = (last.results || []).filter(r => !r.ok || r.skipped?.length);
   const okAccts = ok.flatMap(r => r.accounts || []);
   if (ok.length && !failed.length) {
     showToast("success", "已更新", okAccts.join(" + ") || "数据已同步");
@@ -3272,6 +3324,32 @@ function renderStaleBanner(data = currentDataRef.data) {
   el.title = running && detail ? `上一次同步：${detail}` : detail;
 }
 
+async function uploadStatement(file) {
+  const fd = new FormData();
+  fd.set("file", file);
+  const post = async () => {
+    const response = await fetch("/api/upload", { method: "POST", body: fd });
+    return [response, await response.json()];
+  };
+  let [res, result] = await post();
+  if (result.preview) {
+    const info = result.preview, dialog = $("pdf-review");
+    $("pdf-summary").textContent = `净值 ${fmtNum(info.nav)} · 股票 ${info.stocks} 行 · 期权 ${info.options} 行`;
+    $("pdf-account").value = info.account;
+    $("pdf-date").value = info.as_of;
+    dialog.returnValue = "";
+    const closed = new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+    dialog.showModal();
+    await closed;
+    if (dialog.returnValue !== "save") return null;
+    fd.set("account", $("pdf-account").value);
+    fd.set("as_of", $("pdf-date").value);
+    [res, result] = await post();
+  }
+  if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
+  return result;
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   $("refresh-btn").addEventListener("click", refreshFromIBKR);
   resumeRefreshWatch();
@@ -3313,20 +3391,29 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
   $("file").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
+    const input = e.target, f = input.files[0];
     if (!f) return;
+    input.disabled = true;
     $("status").textContent = "解析中…";
-    const fd = new FormData();
-    fd.append("file", f);
-    const res = await fetch("/api/upload", { method: "POST", body: fd });
-    const j = await res.json();
-    if (!res.ok) {
-      $("status").textContent = "失败: " + (j.error || "未知错误");
-      return;
+    let saved = false;
+    try {
+      const result = await uploadStatement(f);
+      if (!result) return;
+      saved = true;
+      await loadPortfolio();
+      if (result.skipped?.length) {
+        const detail = result.skipped.map(id => `${maskAccountId(id)} · ${result.reasons?.[id] || "未保存"}`);
+        showToast("warn", `更新 ${result.accounts.length} 户，跳过 ${result.skipped.length} 户`, detail.join("；"), 10000);
+      } else {
+        showToast("success", "已更新", `已导入 ${result.accounts.length} 个账户`);
+      }
+    } catch (err) {
+      showToast("error", saved ? "已保存，页面刷新失败" : "未导入", err.message, 10000);
+    } finally {
+      $("status").textContent = "";
+      input.disabled = false;
+      input.value = "";
     }
-    $("status").textContent = "已更新 ✓";
-    await loadPortfolio();
-    setTimeout(() => $("status").textContent = "", 2500);
   });
 
   document.querySelectorAll("#tab-switcher button").forEach(b =>

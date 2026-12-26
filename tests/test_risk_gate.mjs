@@ -479,14 +479,14 @@ test("结论：卖 put 到止损线是红；到预警线、正股跌到成本线
   const red = R.riskVerdict(calm, null, null, null, CFG,
     stops([sold("SOXL", "06NOV26", 80, -2, 1000, 3500), sold("VRT", "20NOV26", 200, -1, 900, 2000)],
           [lot("ETHU", 1000, -0.5)]));
-  assert.equal(red.putStops, 1);                       // 3.5x
+  assert.equal(red.putStops, 2);                       // 3.5x：一行 2 张，数的是合约
   assert.equal(red.putWarns, 1);                       // 2.22x
   assert.equal(red.stockDrops, 1);
   assert.equal(red.level, "red");
   const warn = R.riskVerdict(calm, null, null, null, CFG,
     stops([sold("SOXL", "06NOV26", 80, -2, 1000, 2500)], []));   // 2.5x：只到预警
   assert.equal(warn.putStops, 0);
-  assert.equal(warn.putWarns, 1);
+  assert.equal(warn.putWarns, 2);
   assert.equal(warn.level, "amber");
   const amber = R.riskVerdict(calm, null, null, null, CFG, stops([], [lot("ETHU", 1000, -0.5)]));
   assert.equal(amber.putStops, 0);

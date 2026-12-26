@@ -28,9 +28,9 @@ from parser.flex_fetch import (FLEX_BUDGET_SEC, FLEX_CONFIG_NOTES,
 from parser.dataroma import fetch_all as fetch_all_13f
 from parser.quotes import needed_closes, refresh_after, resolve_closes
 from parser import cta_state, notify
-from parser.risk_alerts import evaluate as evaluate_risk_alerts
+from parser.risk_alerts import evaluate as evaluate_risk_alerts, mask_account_id
 from parser.ibkr_flex_csv import describe_sections
-from parser.snapshots import MAX_KEEP, load_snapshots, record_snapshot
+from parser.snapshots import MAX_KEEP, _as_of_date, load_snapshots, record_snapshot
 from parser.targets import evaluate_targets
 
 BASE_DIR = Path(__file__).parent
@@ -133,29 +133,83 @@ def _atomic_write_json(path: Path, data, indent: int | None = None) -> None:
         raise
 
 
-def _save_accounts(payload: dict) -> tuple[list[str], list[str]]:
-    """Write per-account JSON files; returns (saved, skipped) account ids.
+# Single worker, multiple threads. Atomic replace alone does not serialize a
+# date comparison with the subsequent account AND snapshot writes.
+_import_lock = Lock()
 
-    Writes go through _atomic_write_json so a concurrent reader never sees
-    a half-written JSON (upload, refresh and the auto-sync thread all write
-    into UPLOAD_DIR from different threads).
-    """
+
+def _import_issue(data: dict, current: dict | None) -> str:
+    quality = data.get("data_quality") or {}
+    if not quality.get("nav_present"):
+        return "缺少有效净值，请检查 Net Asset Value"
+    if not quality.get("positions_complete"):
+        if any(o.get("right") not in ("P", "C") for o in data.get("options", [])):
+            return "期权持仓方向未识别，请检查 Put/Call 列"
+        return "持仓缺失或不完整，请核对 Open Positions、数量、行权价及方向"
+    day = _as_of_date(data)
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except (TypeError, ValueError):
+        return "无法确认报表截止日"
+    # A mistyped year would make every later statement look "older" and be
+    # refused. One day of slack covers a server clock behind the market's.
+    if date.fromisoformat(day) > date.today() + timedelta(days=1):
+        return f"报表截止日 {day} 在未来，请核对"
+    if current:
+        previous = _as_of_date(current)
+        if previous and day < previous:
+            return f"旧报表 {day} 早于当前 {previous}，已保留当前版本"
+        # Do not lose a verified ledger to a second, narrower export on the
+        # same day. A newer book may advance independently of its flow data.
+        prior = current.get("data_quality") or {}
+        if (day == previous and not quality.get("flows_complete")
+                and prior.get("flows_complete", bool(current.get("cash_flows")))):
+            return "同日新报表缺少完整资金流水，已保留原版"
+    return ""
+
+
+def _save_accounts(payload: dict) -> tuple[list[str], dict[str, str]]:
+    """All import paths, including resumed Flex requests, use this gate."""
     saved: list[str] = []
-    skipped: list[str] = []
-    for acct_id, data in (payload.get("accounts") or {}).items():
-        if not _ACCT_ID_RE.match(acct_id or ""):
-            app.logger.warning("refusing to save account with unsafe id %r", acct_id)
-            skipped.append(str(acct_id))
-            continue
-        _atomic_write_json(UPLOAD_DIR / f"{acct_id}.json", data, indent=2)
-        # Weekly-recap raw material. A snapshot failure must never fail the
-        # upload that produced perfectly good account data.
-        try:
-            record_snapshot(UPLOAD_DIR, acct_id, data)
-        except Exception:
-            app.logger.exception("snapshot record failed for %s", acct_id)
-        saved.append(acct_id)
+    skipped: dict[str, str] = {}
+    with _import_lock:
+        for acct_id, data in (payload.get("accounts") or {}).items():
+            if (not _ACCT_ID_RE.fullmatch(acct_id or "")
+                    or acct_id.lower() in {"last_portfolio", "all"}):
+                skipped[str(acct_id)] = "无效账户编号"
+                continue
+            path = UPLOAD_DIR / f"{acct_id}.json"
+            try:
+                current = None
+                if path.exists():
+                    current = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(current, dict):
+                        raise ValueError("invalid account")
+                elif LEGACY_STATE_FILE.exists():
+                    legacy = json.loads(LEGACY_STATE_FILE.read_text(encoding="utf-8"))
+                    if ((legacy.get("account") or {}).get("Account") or "default") == acct_id:
+                        current = legacy
+                issue = _import_issue(data, current)
+                if issue:
+                    skipped[acct_id] = issue
+                    continue
+                _atomic_write_json(path, data, indent=2)
+            except (OSError, ValueError, AttributeError, TypeError, KeyError):
+                app.logger.exception("account import failed for %s", acct_id)
+                skipped[acct_id] = "账户文件读写异常，未替换"
+                continue
+            # Snapshot recording stays best-effort after a successful import.
+            try:
+                record_snapshot(UPLOAD_DIR, acct_id, data)
+            except Exception:
+                app.logger.exception("snapshot record failed for %s", acct_id)
+            saved.append(acct_id)
     return saved, skipped
+
+
+def _skip_message(skipped: dict[str, str]) -> str:
+    return "；".join(f"{mask_account_id(key)} · {reason}" for key, reason in skipped.items())
 
 
 @app.get("/")
@@ -294,7 +348,22 @@ def upload():
             payload = parse_ibkr_auto(raw)
         elif name.endswith(".pdf"):
             single = parse_ibkr_pdf(f.read())
-            acct_id = (single.get("account") or {}).get("Account") or "default"
+            # The table importer cannot always recover account/date. Never
+            # silently publish such a file as the shared "default" account.
+            quality = single.get("data_quality") or {}
+            if not quality.get("nav_present") or not quality.get("positions_complete"):
+                return jsonify({"error": "PDF 净值或持仓无法核对，请使用 CSV"}), 422
+            acct_id = (single.get("account") or {}).get("Account") or request.form.get("account", "").strip()
+            day = _as_of_date(single) or request.form.get("as_of", "").strip()
+            if not acct_id or not day:
+                return jsonify({"error": "请核对 PDF 账户和报表截止日",
+                                "preview": {"account": acct_id, "as_of": day,
+                                            "nav": single["nav"]["total"],
+                                            "stocks": len(single["stocks"]),
+                                            "options": len(single["options"])}}), 422
+            single["account"]["Account"] = acct_id
+            if not _as_of_date(single):
+                single["statement"]["Period"] = f"截至 {date.fromisoformat(day).isoformat()}"
             payload = {"accounts": {acct_id: single}}
         else:
             return jsonify({"error": "unsupported file type, please upload .csv or .pdf"}), 400
@@ -302,19 +371,14 @@ def upload():
         return jsonify({"error": f"parse failed: {exc}"}), 400
 
     saved, skipped = _save_accounts(payload)
-    # Nothing saved is a failure regardless of *why* — the old guard
-    # (`skipped and not saved`) let a statement that parsed to zero accounts
-    # (every section unrecognized, or blank ClientAccountIDs) return
-    # ok:true, and the UI printed 已更新 ✓ while uploads/ was never touched.
-    if not saved:
-        msg = ("statement contains no valid account ids" if skipped
-               else "statement parsed but contained no account data "
-                    "(no recognizable sections or account ids)")
-        return jsonify({"error": msg}), 400
-
-    resp = {"ok": True, "accounts": saved}
+    if not saved and not skipped:
+        return jsonify({"error": "未识别到有效账户或报表数据"}), 400
+    resp = {"ok": bool(saved), "accounts": saved}
     if skipped:
-        resp["skipped"] = skipped
+        resp.update(skipped=list(skipped), reasons=skipped)
+        if not saved:
+            resp["error"] = _skip_message(skipped)
+            return jsonify(resp), 409
     return jsonify(resp)
 
 
@@ -652,7 +716,7 @@ def _risk_alerts_payload() -> tuple[dict, int]:
                 "market": market}, 200
     try:
         out = evaluate_risk_alerts(accounts, _read_risk_settings(),
-                                   _read_position_settings(), _read_quotes_cache())
+                                   _read_position_settings(), _read_quotes_cache(), internal=True)
     except Exception:  # noqa: BLE001 - a statement shape this port has not met
         # A consumer must be able to tell "could not judge" from "nothing is
         # over a line"; an empty list here would read as all clear.
@@ -666,6 +730,8 @@ def _risk_alerts_payload() -> tuple[dict, int]:
 @app.get("/api/risk/alerts")
 def risk_alerts():
     payload, status = _risk_alerts_payload()
+    for account in payload.get("accounts", []):
+        account.pop("_scope", None)  # internal mail identity, never public
     return jsonify(payload), status
 
 
@@ -1421,13 +1487,11 @@ def _refresh_work(specs: list, trigger: str) -> tuple[dict, int]:
                             spec.tag, len(csv_body), ", ".join(sections) or "none")
             payload = parse_ibkr_auto(csv_body)
             saved, skipped = _save_accounts(payload)
-            if saved:
-                entry.update({"ok": True, "accounts": saved, "sections": sections})
-                if skipped:
-                    entry["skipped"] = skipped
-            else:
-                entry.update({"ok": False, "error": "statement contains no valid account ids",
-                              "sections": sections})
+            entry.update({"ok": bool(saved), "accounts": saved, "sections": sections})
+            if skipped:
+                entry.update(skipped=list(skipped), reasons=skipped, error=_skip_message(skipped))
+            elif not saved:
+                entry["error"] = "statement contains no valid account ids"
         except FlexFetchError as exc:
             # exc.raw is IBKR's own envelope, token-redacted — the parsed
             # code/message drop everything IBKR said around them, and that
@@ -1719,9 +1783,9 @@ def _record_sync_outcome(payload: dict, trigger: str) -> None:
     """
     verdicts = {
         str(r.get("tag", "?")): {
-            "ok": bool(r.get("ok")),
+            "ok": bool(r.get("ok") and not r.get("skipped")),
             "pending": bool(r.get("pending")),
-            "detail": "ok" if r.get("ok") else str(r.get("error") or "?"),
+            "detail": str(r.get("error") or ("ok" if r.get("ok") else "?")),
         }
         for r in payload.get("results", [])
     }

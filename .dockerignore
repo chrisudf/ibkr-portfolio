@@ -8,3 +8,6 @@ uploads/*.csv
 uploads/*.pdf
 .DS_Store
 .env
+.pytest_cache/
+uploads/*.jsonl
+scripts/sync.env
