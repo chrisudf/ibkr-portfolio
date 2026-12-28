@@ -12,8 +12,10 @@ services:
       - app_data:/app/uploads
     expose:
       - "8000"
+    # app 自己不验密码，密码在 Caddy 那一层。所以只能和 Caddy 同网：别放回 web，
+    # 那边挂着公开网站，任何一个被攻破都能绕过密码直接读持仓（lesson.md #32）
     networks:
-      - web
+      - panel
 
   caddy:
     image: caddy:2-alpine
@@ -27,6 +29,7 @@ services:
       - caddy_config:/config
     networks:
       - web
+      - panel
     depends_on:
       - app
 
@@ -36,4 +39,5 @@ volumes:
   caddy_config:
 
 networks:
-  web:
+  web:      # 别的项目的公开网站挂在这里（外部名 deploy_web）
+  panel:    # 只有 app 和 Caddy
