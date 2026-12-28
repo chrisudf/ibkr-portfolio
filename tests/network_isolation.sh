@@ -37,6 +37,8 @@ done
 # 按名字和按 IP 都不许通
 ip="$(docker inspect "$(dc ps -q app)" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}')"
 [ -n "${ip// /}" ] || { echo "FAIL: 取不到 app 的 IP"; exit 1; }
+# 先证明 public-site 自己发得出请求，否则下面的"连不到"可能只是命令没跑起来
+get public-site public-site || { echo "FAIL: public-site 发不出请求，检查无效"; exit 1; }
 for target in app $ip; do
   if get public-site "$target"; then echo "FAIL: 公开网站能直接访问面板（$target）"; exit 1; fi
 done
