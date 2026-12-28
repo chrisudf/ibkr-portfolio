@@ -52,6 +52,14 @@ jobs:
           node-version: "22"
       - run: node --test tests/*.mjs
 
+  # 真起容器：公开网络里的容器连不到面板，Caddy 能连到（lesson.md #32）
+  network:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/network_isolation.sh
+
   backtest:
     runs-on: ubuntu-latest
     timeout-minutes: 15

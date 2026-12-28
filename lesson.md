@@ -731,3 +731,14 @@ token 改评论、动 PR 元数据。改成 `workflow_run` 后又被指出第二
 **教训**：**拿已存的值当下限时，存进去之前先给它设上限**。单向的闸门遇到一个离谱的值就再也打不开。
 
 **已固化为**：`tests/test_import_gate.py` 的 `test_future_date_is_refused_so_it_cannot_block_later_syncs`。
+
+## 部署隔离（2026-12-28）
+
+### 32. 密码只在反向代理那一层时，同一个 Docker 网络就等于免登录
+
+- **现象**：公网访问面板要密码，但和它同网的容器直接请求 `app` 不用。
+- **原因**：Basic Auth 由 Caddy 验，`app` 自己不验；别的项目为了让 Caddy 反代也挂进同一个网络时，
+  容器之间可以绕过 Caddy 互相访问。
+- **修法**：`app` 移到只有 Caddy 加入的 `panel` 网络。
+- **教训**：共享反向代理不等于要共享网络。每个靠代理验密码的服务，都要有一个只和代理共用的网络。
+- 已固化为：`tests/network_isolation.sh`（CI 的 network job 真起容器，从公开网络连 `app` 必须失败）。

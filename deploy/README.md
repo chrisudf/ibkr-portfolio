@@ -60,6 +60,24 @@ cd deploy
 docker compose up -d --build
 ```
 
+## 同一台机器上再挂别的网站
+
+面板程序自己不验密码，密码由 Caddy 验。所以 `app` 单独在 `panel` 网络里，只有 Caddy 能连到它。
+
+- 公开网站：加入 `deploy_web`（Caddy 也在里面），这个网络里的容器连不到 `app`。
+- 同样靠 Caddy 验密码、或者读得到持仓的服务：**别放进 `deploy_web`**，单独建一个网络，
+  再用服务器上的 `docker-compose.override.yml` 把 Caddy 接进去：
+
+```yaml
+services:
+  caddy:
+    networks:
+      - my_private_edge
+networks:
+  my_private_edge:
+    external: true        # 先 docker network create my_private_edge
+```
+
 ## 备份持仓数据
 
 数据放在 `app_data` volume 里。**注意实际的 volume 名带 compose 项目名前缀** ——
