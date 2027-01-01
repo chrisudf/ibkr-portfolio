@@ -2,6 +2,11 @@ services:
   app:
     build: ..
     restart: unless-stopped
+    logging:  # docker 默认不限日志大小；上限 30 MB
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # Share credentials with scripts/ibkr_sync.sh so the on-demand /api/refresh
     # button uses the same ACCOUNTS/BASIC_AUTH/UPLOAD_URL config as cron.
     # sync.env is gitignored; we mount the host file via env_file so secrets
@@ -20,6 +25,11 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "80:80"
       - "443:443"
